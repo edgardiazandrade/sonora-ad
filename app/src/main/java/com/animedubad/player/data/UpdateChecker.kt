@@ -33,8 +33,8 @@ data class AppUpdateInfo(
  * Verificador automático de actualizaciones estilo Nuvio usando GitHub Releases (100% gratis).
  */
 object AppUpdateChecker {
-    // Reemplazar con "TU_USUARIO/sonora-ad" en cuanto se publique el repositorio en GitHub
-    const val GITHUB_REPO = ""
+    // Repositorio oficial en GitHub Releases para actualizaciones automáticas estilo Nuvio
+    const val GITHUB_REPO = "edgardiazandrade/sonora-ad"
 
     private val json = Json {
         ignoreUnknownKeys = true
