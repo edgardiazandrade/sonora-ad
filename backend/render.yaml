@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: audiodub-ad-backend
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    envVars:
+      - key: PORT
+        value: "10000"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_DAILY_MAX_TOKENS
+        value: "800000"
+      - key: GEMINI_DAILY_MAX_REQUESTS
+        value: "200"

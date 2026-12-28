@@ -1,0 +1,11 @@
+google-genai
+edge-tts
+imageio-ffmpeg
+python-dotenv
+pydantic
+yt-dlp
+faster-whisper
+fastapi
+uvicorn
+requests
+boto3

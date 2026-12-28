@@ -1,0 +1,20 @@
+# Secretos y entorno local (NUNCA subir a GitHub)
+backend/.env
+local.properties
+*.jks
+*.keystore
+
+# Entornos virtuales y cachés Python
+backend/.venv/
+backend/work/
+backend/cache_overlays/
+**/__pycache__/
+*.pyc
+
+# Compilados y cachés Android / Gradle
+.gradle/
+.kotlin/
+.idea/
+app/build/
+build/
+*.iml

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Arco izquierdo en Amarillo (#FFD166) -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFD166"
+        android:strokeWidth="6.0"
+        android:strokeLineCap="round"
+        android:pathData="M34,37 Q40,54 34,71" />
+
+    <!-- Arco superior derecho en Azul Celeste (#29A8F2) -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#29A8F2"
+        android:strokeWidth="6.0"
+        android:strokeLineCap="round"
+        android:pathData="M43,31 Q56,43 74,45" />
+
+    <!-- Arco inferior derecho en Turquesa (#55D6E8) -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#55D6E8"
+        android:strokeWidth="6.0"
+        android:strokeLineCap="round"
+        android:pathData="M43,77 Q56,65 74,63" />
+
+    <!-- Triángulo Play hueco redondeado en Blanco (#F5F7FA) -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#F5F7FA"
+        android:strokeWidth="5.4"
+        android:strokeLineJoin="round"
+        android:strokeLineCap="round"
+        android:pathData="M44,44.5 L63,54 L44,63.5 Z" />
+</vector>
