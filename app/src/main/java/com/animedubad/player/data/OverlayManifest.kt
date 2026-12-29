@@ -194,10 +194,30 @@ class OverlayRepository(private val context: Context) {
         prefs.edit().putLong("daily_token_limit", safe).apply()
     }
 
-    fun getServerUrl(): String = prefs.getString("server_url", "http://10.0.2.2:8000") ?: "http://10.0.2.2:8000"
+    fun getServerUrl(): String {
+        val defaultCloudUrl = "https://sonora-ad.onrender.com"
+        val saved = prefs.getString("server_url", null)?.trim().orEmpty()
+        if (saved.isBlank() || saved == "http://10.0.2.2:8000") {
+            return defaultCloudUrl
+        }
+        // Migración única para usuarios que probaron antes con IP local LAN
+        if (!prefs.getBoolean("migrated_cloud_v1", false) &&
+            (saved.startsWith("http://192.168.") || saved.startsWith("http://10.0."))
+        ) {
+            prefs.edit()
+                .putString("server_url", defaultCloudUrl)
+                .putBoolean("migrated_cloud_v1", true)
+                .apply()
+            return defaultCloudUrl
+        }
+        return saved
+    }
 
     fun saveServerUrl(url: String) {
-        prefs.edit().putString("server_url", url.trim().trimEnd('/')).apply()
+        prefs.edit()
+            .putString("server_url", url.trim().trimEnd('/'))
+            .putBoolean("migrated_cloud_v1", true)
+            .apply()
     }
 
     // Mejora 2: 4 voces independientes del teléfono (Narrador AD, Masculina, Femenina, Extras) y velocidad

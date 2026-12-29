@@ -306,8 +306,8 @@ class BackendClient(private val repository: OverlayRepository) {
     private fun httpGetText(urlStr: String): String {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 12_000
-            readTimeout = 20_000
+            connectTimeout = 30_000
+            readTimeout = 75_000
         }
         return try {
             val code = conn.responseCode
@@ -326,8 +326,8 @@ class BackendClient(private val repository: OverlayRepository) {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
-            connectTimeout = 12_000
-            readTimeout = 20_000
+            connectTimeout = 30_000
+            readTimeout = 75_000
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
         }
         return try {
@@ -347,8 +347,8 @@ class BackendClient(private val repository: OverlayRepository) {
     private fun httpDownloadToFile(urlStr: String, outFile: File) {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 15_000
-            readTimeout = 30_000
+            connectTimeout = 30_000
+            readTimeout = 60_000
         }
         try {
             val code = conn.responseCode
