@@ -1,13 +1,15 @@
 # Stage 1: Imagen oficial fijada de bgutil-ytdlp-pot-provider 2.0.2 (Node 26 Bookworm)
 FROM brainicism/bgutil-ytdlp-pot-provider:2.0.2 AS bgutil_stage
 
-# Stage 2: Backend Python + FFmpeg + runtime Node y servidor bgutil interno (127.0.0.1:4416)
-FROM python:3.11-slim-bookworm
+# Stage 2: Backend Python + FFmpeg + QuickJS + runtime Node y servidor bgutil interno (127.0.0.1:4416)
+# Debian Trixie incluye el paquete quickjs en sus repositorios oficiales.
+FROM python:3.11-slim-trixie
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     libatomic1 \
     quickjs \
+    && qjs -e "if (1 + 1 !== 2) throw new Error('QuickJS smoke test failed')" \
     && rm -rf /var/lib/apt/lists/*
 
 # Copiar Node.js moderno y servidor compilado de bgutil desde la imagen oficial verificada
