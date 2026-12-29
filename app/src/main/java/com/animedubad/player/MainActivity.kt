@@ -68,6 +68,18 @@ class MainActivity : ComponentActivity() {
         private const val UPDATE_NOTIFICATION_ID = 4103
     }
 
+    // Recibe enlaces compartidos vía onNewIntent() cuando la app ya está abierta (primer o segundo plano)
+    private var incomingSharedYouTube by mutableStateOf<Pair<Long, String>?>(null)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val sharedId = extractSharedYouTubeId(intent)
+        if (sharedId != null) {
+            incomingSharedYouTube = System.nanoTime() to sharedId
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -110,6 +122,7 @@ class MainActivity : ComponentActivity() {
                 var extendedAd by remember { mutableStateOf(repository.isExtendedAdEnabled()) }
                 var lastErrorLog by remember { mutableStateOf(repository.getLastErrorLog()) }
                 var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
+                var activeRemoteJobId by remember { mutableStateOf<String?>(null) }
 
                 // Verificar actualizaciones estilo Nuvio (GitHub Releases) al abrir la app
                 LaunchedEffect(Unit) {
@@ -130,6 +143,18 @@ class MainActivity : ComponentActivity() {
                             ScreenState.Home
                         }
                     )
+                }
+
+                LaunchedEffect(incomingSharedYouTube) {
+                    val (_, newVideoId) = incomingSharedYouTube ?: return@LaunchedEffect
+                    activeRemoteJobId?.let { oldJob ->
+                        scope.launch { backendClient.cancelRemoteJob(serverUrl, oldJob) }
+                        activeRemoteJobId = null
+                    }
+                    readyPackageForPlayer = null
+                    loadingError = null
+                    loadingPercent = 0
+                    screen = ScreenState.LoadingYouTube(youtubeVideoId = newVideoId, mode = "both")
                 }
 
                 fun refreshCatalogFromServer() {
@@ -328,12 +353,14 @@ class MainActivity : ComponentActivity() {
                                 videoId = s.youtubeVideoId,
                                 mode = s.mode,
                                 optionalFreeApiKey = apiKey,
+                                onJobCreated = { jobId -> activeRemoteJobId = jobId },
                                 onProgress = { pct, msg, liveSum ->
                                     loadingPercent = pct
                                     loadingMessage = msg
                                     if (liveSum.isNotBlank()) loadingLiveSummary = liveSum
                                 },
                             )
+                            activeRemoteJobId = null
                             res.onSuccess { downloaded ->
                                 packages = repository.listInstalledPackages()
                                 loadingPercent = 100
@@ -369,6 +396,11 @@ class MainActivity : ComponentActivity() {
                                 )
                             },
                             onCancel = {
+                                val jobToCancel = activeRemoteJobId
+                                activeRemoteJobId = null
+                                if (!jobToCancel.isNullOrBlank()) {
+                                    scope.launch { backendClient.cancelRemoteJob(serverUrl, jobToCancel) }
+                                }
                                 readyPackageForPlayer = null
                                 screen = ScreenState.Home
                             },
@@ -399,12 +431,14 @@ class MainActivity : ComponentActivity() {
                                 displayName = s.displayName,
                                 mode = s.mode,
                                 optionalFreeApiKey = apiKey,
+                                onJobCreated = { jobId -> activeRemoteJobId = jobId },
                                 onProgress = { pct, msg, liveSum ->
                                     loadingPercent = pct
                                     loadingMessage = msg
                                     if (liveSum.isNotBlank()) loadingLiveSummary = liveSum
                                 },
                             )
+                            activeRemoteJobId = null
                             res.onSuccess { downloaded ->
                                 packages = repository.listInstalledPackages()
                                 loadingPercent = 100
@@ -440,6 +474,11 @@ class MainActivity : ComponentActivity() {
                                 )
                             },
                             onCancel = {
+                                val jobToCancel = activeRemoteJobId
+                                activeRemoteJobId = null
+                                if (!jobToCancel.isNullOrBlank()) {
+                                    scope.launch { backendClient.cancelRemoteJob(serverUrl, jobToCancel) }
+                                }
                                 readyPackageForPlayer = null
                                 screen = ScreenState.Home
                             },

@@ -7,6 +7,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -980,15 +981,16 @@ private fun FreeApiSettingsDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                // Opción 1/2: Activar o desactivar resumen hablado mientras carga
+                // Opción accesible: un solo foco TalkBack con Role.Switch (sin acciones duplicadas)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { autoReadSummary = !autoReadSummary }
-                        .semantics {
-                            contentDescription = "Leer resumen y contexto mientras carga. " +
-                                if (autoReadSummary) "Activado" else "Desactivado"
-                        },
+                        .toggleable(
+                            value = autoReadSummary,
+                            role = Role.Switch,
+                            onValueChange = { autoReadSummary = it },
+                        )
+                        .padding(vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
@@ -1005,7 +1007,7 @@ private fun FreeApiSettingsDialog(
                     }
                     Switch(
                         checked = autoReadSummary,
-                        onCheckedChange = { autoReadSummary = it },
+                        onCheckedChange = null,
                     )
                 }
 

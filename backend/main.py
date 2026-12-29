@@ -71,7 +71,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--model",
         default=None,
-        help="Modelo de Gemini a usar (opcional; por defecto usa GEMINI_MODEL o gemini-3.5-flash-lite).",
+        help="Modelo de Gemini a usar (opcional; por defecto usa GEMINI_MODEL o gemini-2.5-flash-lite).",
     )
     parser.add_argument(
         "--chunk-minutes",
@@ -114,6 +114,11 @@ def parse_args() -> argparse.Namespace:
         "--source-url",
         default=None,
         help="URL original (ej. YouTube) para registrar en manifest.json cuando se analiza un clip local.",
+    )
+    parser.add_argument(
+        "--video-id-override",
+        default=None,
+        help="Identificador único explícito para manifest.json (evita colisiones en videos locales).",
     )
     return parser.parse_args()
 
@@ -213,6 +218,7 @@ def main() -> int:
                     voice_wavs={},
                     clips_by_track={},
                     source_url_override=args.source_url or raw_input,
+                    video_id_override=args.video_id_override,
                 )
                 _cleanup_heavy_temp_files(work_dir)
                 total_elapsed = time.time() - t_total_start
@@ -428,6 +434,7 @@ def main() -> int:
             voice_wavs={},
             clips_by_track={},
             source_url_override=args.source_url,
+            video_id_override=args.video_id_override,
         )
         _cleanup_heavy_temp_files(work_dir)
         total_elapsed = time.time() - t_total_start
@@ -505,6 +512,7 @@ def main() -> int:
             voice_wavs=voice_wavs,
             clips_by_track=clips_by_track,
             source_url_override=args.source_url,
+            video_id_override=args.video_id_override,
         )
         _cleanup_heavy_temp_files(work_dir)
         total_elapsed = time.time() - t_total_start

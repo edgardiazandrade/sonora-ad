@@ -181,10 +181,61 @@ class OverlayRepository(private val context: Context) {
         InstalledOverlayPackage(manifest, targetDir, totalSize)
     }
 
-    fun getFreeGeminiApiKey(): String = prefs.getString("gemini_api_key", "") ?: ""
+    fun getAuthCredentials(): Pair<String, String>? {
+        val encId = prefs.getString("auth_client_id_enc", null).orEmpty()
+        val encSecret = prefs.getString("auth_client_secret_enc", null).orEmpty()
+        if (encId.isBlank() || encSecret.isBlank()) return null
+        val id = SecureKeyStore.decrypt(encId)
+        val secret = SecureKeyStore.decrypt(encSecret)
+        if (id.isBlank() || secret.isBlank()) return null
+        return id to secret
+    }
+
+    fun saveAuthCredentials(clientId: String, clientSecret: String) {
+        val cleanId = clientId.trim()
+        val cleanSecret = clientSecret.trim()
+        if (cleanId.isEmpty() || cleanSecret.isEmpty()) return
+        runCatching {
+            prefs.edit()
+                .putString("auth_client_id_enc", SecureKeyStore.encrypt(cleanId))
+                .putString("auth_client_secret_enc", SecureKeyStore.encrypt(cleanSecret))
+                .remove("client_id_enc")
+                .apply()
+        }
+    }
+
+    fun clearAuthCredentials() {
+        prefs.edit()
+            .remove("auth_client_id_enc")
+            .remove("auth_client_secret_enc")
+            .apply()
+    }
+
+    fun getFreeGeminiApiKey(): String {
+        val enc = prefs.getString("gemini_api_key_enc", null).orEmpty()
+        if (enc.isNotBlank()) {
+            return SecureKeyStore.decrypt(enc)
+        }
+        // Migración automática de clave heredada en texto plano a Android Keystore
+        val legacy = prefs.getString("gemini_api_key", "")?.trim().orEmpty()
+        if (legacy.isNotBlank()) {
+            saveFreeGeminiApiKey(legacy)
+            return legacy
+        }
+        return ""
+    }
 
     fun saveFreeGeminiApiKey(key: String) {
-        prefs.edit().putString("gemini_api_key", key.trim()).apply()
+        val clean = key.trim()
+        val editor = prefs.edit().remove("gemini_api_key")
+        if (clean.isEmpty()) {
+            editor.remove("gemini_api_key_enc")
+        } else {
+            runCatching {
+                editor.putString("gemini_api_key_enc", SecureKeyStore.encrypt(clean))
+            }
+        }
+        editor.apply()
     }
 
     fun getDailyTokenLimit(): Long = prefs.getLong("daily_token_limit", 800_000L)

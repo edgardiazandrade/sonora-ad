@@ -2,18 +2,58 @@
 
 from __future__ import annotations
 
-import base64
 import os
 import re
 import shutil
 import subprocess
 import sys
-import tempfile
+import time
 from pathlib import Path
 
 import imageio_ffmpeg
 
+from src.pot_provider import (
+    classify_ytdlp_error,
+    get_ytdlp_pot_args,
+    log_ytdlp_diagnostic,
+)
+
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+
+
+def is_low_memory_mode() -> bool:
+    return (os.getenv("SONORA_LOW_MEMORY") or "0").strip().lower() in {"1", "true", "yes"}
+
+
+def get_ffmpeg_thread_args() -> list[str]:
+    """En modo baja memoria (Render Free 512 MB) limita hilos de FFmpeg a 1 sin cambiar resolución ni calidad."""
+    return ["-threads", "1"] if is_low_memory_mode() else []
+
+
+def get_ytdlp_js_runtime(prefer: str | None = None) -> tuple[str, list[str]]:
+    """
+    Selecciona el runtime JS para el solver EJS de yt-dlp y registra explícitamente cuál se usa.
+    Prioridad en modo 'auto': quickjs (qjs, ~15 MB RAM) -> node -> deno.
+    """
+    mode = (prefer or os.getenv("SONORA_JS_RUNTIME") or "auto").strip().lower()
+    qjs_bin = (os.getenv("QUICKJS_BIN") or "").strip() or shutil.which("qjs") or shutil.which("quickjs")
+    node_bin = shutil.which("node")
+    deno_bin = shutil.which("deno")
+
+    if mode in ("auto", "quickjs") and qjs_bin and Path(qjs_bin).exists():
+        print(f"[YT-JS] runtime=quickjs bin={qjs_bin}")
+        return "quickjs", ["--js-runtimes", f"quickjs:{qjs_bin}", "--remote-components", "ejs:github"]
+
+    if mode in ("auto", "node") and node_bin:
+        print(f"[YT-JS] runtime=node bin={node_bin}")
+        return "node", ["--js-runtimes", "node", "--remote-components", "ejs:github"]
+
+    if mode in ("auto", "deno") and deno_bin:
+        print(f"[YT-JS] runtime=deno bin={deno_bin}")
+        return "deno", ["--js-runtimes", "deno", "--remote-components", "ejs:github"]
+
+    print("[YT-JS] runtime=none (sin runtime JS disponible en PATH)")
+    return "none", []
 
 
 def get_ffmpeg_exe() -> str:
@@ -71,7 +111,7 @@ def cut_clip(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg = get_ffmpeg_exe()
 
-    cmd = [ffmpeg, "-y", "-ss", f"{max(0.0, start_sec):.3f}", "-i", str(input_path)]
+    cmd = [ffmpeg, "-y", *get_ffmpeg_thread_args(), "-ss", f"{max(0.0, start_sec):.3f}", "-i", str(input_path)]
     if duration_sec is not None and duration_sec > 0:
         cmd.extend(["-t", f"{duration_sec:.3f}"])
 
@@ -135,7 +175,7 @@ def make_analysis_clip(
         ([], vf_plain, "CPU sin reloj"),
     ]
     for hw_args, attempt_vf, mode_label in attempts:
-        cmd = [ffmpeg, "-y", "-nostdin", *hw_args, "-ss", f"{max(0.0, start_sec):.3f}", "-i", str(input_path)]
+        cmd = [ffmpeg, "-y", "-nostdin", *get_ffmpeg_thread_args(), *hw_args, "-ss", f"{max(0.0, start_sec):.3f}", "-i", str(input_path)]
         if duration_sec is not None and duration_sec > 0:
             cmd.extend(["-t", f"{duration_sec:.3f}"])
         cmd.extend(
@@ -190,91 +230,103 @@ def make_analysis_clip(
     return output_path
 
 
-def get_ytdlp_cookie_args() -> list[str]:
-    """Devuelve ['--cookies', path] si hay cookies de YouTube configuradas (Secret File o env var)."""
-    for candidate in (Path("/etc/secrets/cookies.txt"), Path("cookies.txt")):
-        if candidate.is_file() and candidate.stat().st_size > 20:
-            return ["--cookies", str(candidate)]
-
-    raw_b64 = (os.getenv("YOUTUBE_COOKIES_B64") or "").strip()
-    raw_txt = (os.getenv("YOUTUBE_COOKIES_TXT") or "").strip()
-    content = ""
-    if raw_b64:
-        try:
-            content = base64.b64decode(raw_b64).decode("utf-8", errors="replace")
-        except Exception:
-            content = ""
-    elif raw_txt:
-        content = raw_txt.replace("\\n", "\n")
-
-    if content and len(content) > 20:
-        tmp_cookie = Path(tempfile.gettempdir()) / "sonora_yt_cookies.txt"
-        tmp_cookie.write_text(content, encoding="utf-8")
-        return ["--cookies", str(tmp_cookie)]
-    return []
-
-
-def download_from_url(url: str, output_dir: Path) -> Path:
-    """Descarga un video ligero (<=480p) a MP4 usando yt-dlp con respaldo automático de cliente."""
+def download_from_url(url: str, output_dir: Path, timeout_sec: int = 180) -> Path:
+    """Descarga un video ligero (<=480p) a MP4 usando yt-dlp + PO Token Provider (sin cookies)."""
     output_dir.mkdir(parents=True, exist_ok=True)
     ffmpeg = get_ffmpeg_exe()
 
     before = set(output_dir.glob("*.mp4"))
     output_template = str(output_dir / "%(title).80s_%(id)s.%(ext)s")
 
-    # Detectar runtime JS local (node/deno) requerido por yt-dlp 2026+ para resolver desafíos EJS de YouTube
-    js_args: list[str] = []
-    if shutil.which("node"):
-        js_args = ["--js-runtimes", "node", "--remote-components", "ejs:github"]
-    elif shutil.which("deno"):
-        js_args = ["--js-runtimes", "deno", "--remote-components", "ejs:github"]
-
-    cookie_args = get_ytdlp_cookie_args()
+    # Seleccionar runtime JS (priorizando QuickJS para bajo consumo de RAM, con Node como respaldo explícito)
+    js_runtime, js_args = get_ytdlp_js_runtime()
+    pot_args, pot_health = get_ytdlp_pot_args()
 
     # Solo necesitamos <=480p para análisis con Gemini (5x más rápido y evita errores de streams 4K/SABR)
-    attempts = [
+    attempts: list[tuple[str, list[str]]] = [
         (
-            "estándar <=480p",
+            f"estándar <=480p ({js_runtime}) + PO Token" if pot_args else f"estándar <=480p ({js_runtime}, sin PO Token)",
             [
                 *js_args,
-                *cookie_args,
+                *pot_args,
                 "-f",
                 "bv*[height<=480]+ba/b[height<=480]/bv*+ba/b",
                 "--no-playlist",
+                "--socket-timeout",
+                "20",
                 "--retries",
-                "3",
+                "2",
                 "--fragment-retries",
-                "3",
-            ],
-        ),
-        (
-            "cliente alterno tv/web_safari",
-            [
-                *js_args,
-                *cookie_args,
-                "--extractor-args",
-                "youtube:player_client=tv_embedded,web_safari,ios",
-                "-f",
-                "bv*[height<=480]+ba/b[height<=480]/bv*+ba/b",
-                "--no-playlist",
-                "--retries",
                 "2",
             ],
         ),
         (
-            "respaldo automático",
+            f"cliente alterno web_safari/tv_embedded ({js_runtime})",
             [
                 *js_args,
-                *cookie_args,
+                *pot_args,
+                "--extractor-args",
+                "youtube:player_client=web_safari,tv_embedded",
+                "-f",
+                "bv*[height<=480]+ba/b[height<=480]/bv*+ba/b",
                 "--no-playlist",
+                "--socket-timeout",
+                "20",
                 "--retries",
-                "3",
+                "1",
+                "--fragment-retries",
+                "1",
             ],
         ),
     ]
+    # Respaldo explícito con Node.js si QuickJS falló (nunca silencioso; siempre queda registrado en [YT-DIAG])
+    if js_runtime == "quickjs" and shutil.which("node"):
+        attempts.append(
+            (
+                "respaldo explícito EJS con Node.js + PO Token",
+                [
+                    "--js-runtimes",
+                    "node",
+                    "--remote-components",
+                    "ejs:github",
+                    *pot_args,
+                    "-f",
+                    "bv*[height<=480]+ba/b[height<=480]/bv*+ba/b",
+                    "--no-playlist",
+                    "--socket-timeout",
+                    "20",
+                    "--retries",
+                    "1",
+                    "--fragment-retries",
+                    "1",
+                ],
+            )
+        )
+    # Alternativa degradada sin PO Token solo si el proveedor estaba activo y falló durante la petición
+    if pot_args:
+        attempts.append(
+            (
+                f"respaldo degradado sin PO Token ({js_runtime})",
+                [
+                    *js_args,
+                    "-f",
+                    "bv*[height<=480]+ba/b[height<=480]/bv*+ba/b",
+                    "--no-playlist",
+                    "--socket-timeout",
+                    "20",
+                    "--retries",
+                    "1",
+                    "--fragment-retries",
+                    "1",
+                ],
+            )
+        )
 
     last_err = ""
-    for label, extra_args in attempts:
+    last_category = "unknown"
+    last_friendly = "No se pudo descargar el enlace de YouTube."
+
+    for idx, (label, extra_args) in enumerate(attempts):
         cmd = [
             sys.executable,
             "-m",
@@ -288,24 +340,48 @@ def download_from_url(url: str, output_dir: Path) -> Path:
             output_template,
             url,
         ]
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+            )
+        except subprocess.TimeoutExpired:
+            last_category = "network_timeout"
+            last_friendly = f"Se agotó el tiempo de espera ({timeout_sec}s) descargando el video."
+            last_err = f"TimeoutExpired after {timeout_sec}s"
+            log_ytdlp_diagnostic(f"download:{label}", last_category, last_err, pot_health)
+            if idx < len(attempts) - 1:
+                time.sleep(1.5)
+            continue
+
         if proc.returncode == 0:
+            if idx > 0:
+                log_ytdlp_diagnostic(f"download:{label}", "recovered", "Descarga completada tras respaldo.", pot_health)
             break
+
         combined_err = (proc.stderr or proc.stdout or "").strip()
         err_lines = [ln for ln in combined_err.splitlines() if "ERROR:" in ln]
         last_err = err_lines[-1] if err_lines else combined_err[-240:]
-        print(f"[yt-dlp] Intento ({label}) falló: {last_err}")
+        last_category, last_friendly, is_retryable = classify_ytdlp_error(combined_err)
+        log_ytdlp_diagnostic(f"download:{label}", last_category, last_err, pot_health)
+
+        # No reintentar videos privados, con restricción de edad, geobloqueo o DRM
+        if not is_retryable:
+            break
+        if idx < len(attempts) - 1:
+            time.sleep(1.5)
     else:
         raise RuntimeError(
-            f"yt-dlp no pudo descargar este enlace ({last_err or 'código 1'}). "
-            "Verifica que el video sea público, sin restricción de edad ni DRM."
+            f"[yt-dlp:{last_category}] {last_friendly} ({last_err or 'código 1'})"
         )
+
+    # Si salimos del loop con break por error no reintentable
+    if last_category == "video_restricted" and not (set(output_dir.glob("*.mp4")) - before):
+        raise RuntimeError(f"[yt-dlp:{last_category}] {last_friendly} ({last_err})")
 
     after = set(output_dir.glob("*.mp4"))
     new_files = sorted(after - before, key=lambda p: p.stat().st_mtime, reverse=True)

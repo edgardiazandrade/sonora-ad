@@ -15,7 +15,7 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 
-from src.config import DEFAULT_GEMINI_MODEL
+from src.config import DEFAULT_GEMINI_MODEL, get_gemini_model_candidates, resolve_gemini_model
 from src.context_loader import (
     load_character_collage,
     load_character_images,
@@ -600,12 +600,7 @@ def _polish_script_text_only(
     if not script.segments:
         return script
 
-    polish_candidates = [
-        "gemini-helium",
-        "gemini-4-hydrogen",
-        "gemini-3.8-flash",
-        "gemini-3.5-flash-lite",
-    ]
+    polish_candidates = get_gemini_model_candidates()
     dial_intervals = sorted(
         [(s.start_sec, s.end_sec) for s in script.segments if s.type == "dialogue"],
         key=lambda x: x[0],

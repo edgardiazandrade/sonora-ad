@@ -1,6 +1,7 @@
 package com.animedubad.player.player
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -25,6 +26,59 @@ data class DeviceVoiceOption(
     val name: String,
     val label: String,
 )
+
+/**
+ * Cálculo puro y seguro de velocidad TTS (sin lanzar IllegalArgumentException cuando
+ * la velocidad base supera 1.55x o se combinan multiplicadores emocionales).
+ */
+object TtsRateCalculator {
+    const val MIN_RATE = 0.75f
+    const val MAX_RATE = 2.0f
+    const val DEFAULT_FIT_CAP = 1.55f
+
+    data class RateDecision(
+        val speechRate: Float,
+        val shouldPauseForExtendedAd: Boolean,
+    )
+
+    fun computeSafeSpeechRate(
+        baseSpeechRate: Float,
+        emotion: String,
+        isAd: Boolean,
+        extendedAdEnabled: Boolean,
+        availSec: Double,
+        wordCount: Int,
+    ): RateDecision {
+        val safeBase = baseSpeechRate.coerceIn(MIN_RATE, MAX_RATE)
+        val emotionRateBoost = when (emotion.lowercase()) {
+            "excited", "angry" -> 1.05f
+            "cheerful" -> 1.03f
+            else -> 1.0f
+        }
+        val effectiveBaseRate = (safeBase * emotionRateBoost).coerceIn(MIN_RATE, MAX_RATE)
+        val safeAvailSec = availSec.coerceAtLeast(1.2)
+        val safeWords = wordCount.coerceAtLeast(1)
+        val estimatedSec = safeWords / (2.7 * effectiveBaseRate)
+
+        val shouldPauseForExtendedAd = isAd && extendedAdEnabled && estimatedSec > (safeAvailSec + 0.4)
+        if (shouldPauseForExtendedAd) {
+            return RateDecision(speechRate = effectiveBaseRate, shouldPauseForExtendedAd = true)
+        }
+
+        val upperBound = maxOf(effectiveBaseRate, DEFAULT_FIT_CAP).coerceAtMost(MAX_RATE)
+        val rawBoost = if (estimatedSec > safeAvailSec) {
+            (effectiveBaseRate * (estimatedSec / safeAvailSec)).toFloat()
+        } else {
+            effectiveBaseRate
+        }
+        val speedBoost = rawBoost.coerceIn(effectiveBaseRate, upperBound)
+        val finalRate = if (isAd) maxOf(effectiveBaseRate, speedBoost) else speedBoost
+        return RateDecision(
+            speechRate = finalRate.coerceIn(MIN_RATE, MAX_RATE),
+            shouldPauseForExtendedAd = false,
+        )
+    }
+}
 
 /**
  * Sincroniza:
@@ -77,6 +131,15 @@ class OverlaySyncController(
         deviceTts = TextToSpeech(context.applicationContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 val tts = deviceTts ?: return@TextToSpeech
+                // Atributos de accesibilidad para coexistencia limpia con TalkBack
+                runCatching {
+                    tts.setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                }
                 val mx = Locale("es", "MX")
                 val res = tts.setLanguage(mx)
                 if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
@@ -333,29 +396,18 @@ class OverlaySyncController(
         val thoughtDelta = if (!isAd && seg.isThought) -0.04f else 0.0f
         val pitch = (basePitch + emotionPitchDelta + thoughtDelta).coerceIn(0.75f, 1.30f)
 
-        val emotionRateBoost = when (seg.emotion.lowercase()) {
-            "excited", "angry" -> 1.05f
-            "cheerful" -> 1.03f
-            else -> 1.0f
-        }
-        val effectiveBaseRate = baseSpeechRate * emotionRateBoost
-
         val availSec = (seg.endSec - seg.startSec).coerceAtLeast(1.2)
         val words = text.split(Regex("\\s+")).size
-        val estimatedSec = words / (2.7 * effectiveBaseRate)
-
-        // Modo AD Extendida: si la audiodescripción es más larga que la pausa, pausar el video
-        val shouldPauseForExtendedAd = isAd && extendedAdEnabled && estimatedSec > (availSec + 0.4)
-        val rate = if (shouldPauseForExtendedAd) {
-            effectiveBaseRate
-        } else {
-            val speedBoost = if (estimatedSec > availSec) {
-                (effectiveBaseRate * (estimatedSec / availSec)).toFloat().coerceIn(effectiveBaseRate, 1.55f)
-            } else {
-                effectiveBaseRate
-            }
-            if (isAd) maxOf(effectiveBaseRate, speedBoost) else speedBoost
-        }
+        val rateDecision = TtsRateCalculator.computeSafeSpeechRate(
+            baseSpeechRate = baseSpeechRate,
+            emotion = seg.emotion,
+            isAd = isAd,
+            extendedAdEnabled = extendedAdEnabled,
+            availSec = availSec,
+            wordCount = words,
+        )
+        val shouldPauseForExtendedAd = rateDecision.shouldPauseForExtendedAd
+        val rate = rateDecision.speechRate
 
         currentTtsDuckVolume = if (isAd) 20 else 12
         tts.setPitch(pitch)

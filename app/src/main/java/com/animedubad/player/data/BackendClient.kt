@@ -46,7 +46,7 @@ data class CreateJobPayload(
     val mode: String = "both",
     @SerialName("tts_provider") val ttsProvider: String = "device",
     val general: Boolean = true,
-    @SerialName("gemini_api_key") val geminiApiKey: String? = null,
+    @SerialName("daily_token_limit") val dailyTokenLimit: Long? = null,
 )
 
 @Serializable
@@ -60,6 +60,12 @@ data class JobStatusResponse(
     @SerialName("live_summary") val liveSummary: String = "",
 )
 
+@Serializable
+data class RegisterClientResponse(
+    @SerialName("client_id") val clientId: String,
+    @SerialName("client_secret") val clientSecret: String,
+)
+
 class BackendClient(private val repository: OverlayRepository) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -67,15 +73,83 @@ class BackendClient(private val repository: OverlayRepository) {
         encodeDefaults = true
     }
 
-    private fun normalizeBaseUrl(baseUrl: String): String {
-        return baseUrl.trim().trimEnd('/')
+    private fun normalizeAndValidateBaseUrl(baseUrl: String): String {
+        val clean = baseUrl.trim().trimEnd('/')
+        require(clean.isNotBlank()) { "La URL del servidor está vacía." }
+        val parsed = URL(clean)
+        val protocol = parsed.protocol.lowercase()
+        val host = parsed.host.lowercase()
+        val isLocalDebugHost = host == "localhost" || host == "127.0.0.1" || host == "10.0.2.2"
+        if (protocol != "https" && !isLocalDebugHost) {
+            error("Por seguridad, el servidor debe usar HTTPS (solo se permite HTTP en localhost/10.0.2.2).")
+        }
+        return clean
+    }
+
+    private fun ensureRegisteredCredentials(base: String, forceRefresh: Boolean = false): Pair<String, String> {
+        if (!forceRefresh) {
+            repository.getAuthCredentials()?.let { return it }
+        } else {
+            repository.clearAuthCredentials()
+        }
+        val conn = (URL("$base/auth/register").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 30_000
+            readTimeout = 60_000
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+        }
+        val text = try {
+            conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
+            if (code !in 200..299) {
+                error("No se pudo registrar esta instalación (HTTP $code): ${body.take(180)}")
+            }
+            body
+        } finally {
+            conn.disconnect()
+        }
+        val reg = json.decodeFromString<RegisterClientResponse>(text)
+        repository.saveAuthCredentials(reg.clientId, reg.clientSecret)
+        return reg.clientId to reg.clientSecret
+    }
+
+    private fun attachAuthHeaders(
+        conn: HttpURLConnection,
+        base: String,
+        optionalFreeApiKey: String? = null,
+        dailyTokenLimit: Long? = null,
+        forceRefreshAuth: Boolean = false,
+    ) {
+        val (clientId, clientSecret) = ensureRegisteredCredentials(base, forceRefresh = forceRefreshAuth)
+        conn.setRequestProperty("X-Client-Id", clientId)
+        conn.setRequestProperty("Authorization", "Bearer $clientSecret")
+        val cleanKey = optionalFreeApiKey?.trim().orEmpty()
+        if (cleanKey.isNotEmpty()) {
+            conn.setRequestProperty("X-Gemini-Api-Key", cleanKey)
+        }
+        val limit = dailyTokenLimit ?: repository.getDailyTokenLimit()
+        if (limit > 0L) {
+            conn.setRequestProperty("X-Daily-Token-Limit", limit.toString())
+        }
     }
 
     suspend fun fetchCatalog(baseUrl: String): Result<List<CatalogItem>> = withContext(Dispatchers.IO) {
         runCatching {
-            val base = normalizeBaseUrl(baseUrl)
+            val base = normalizeAndValidateBaseUrl(baseUrl)
             val body = httpGetText("$base/catalog")
             json.decodeFromString<CatalogResponse>(body).items
+        }
+    }
+
+    suspend fun cancelRemoteJob(baseUrl: String, jobId: String): Result<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (jobId.isBlank() || jobId.startsWith("cached-")) return@runCatching true
+            val base = normalizeAndValidateBaseUrl(baseUrl)
+            httpPostJson("$base/jobs/$jobId/cancel", "{}")
+            true
         }
     }
 
@@ -84,7 +158,7 @@ class BackendClient(private val repository: OverlayRepository) {
         videoId: String,
     ): Result<InstalledOverlayPackage> = withContext(Dispatchers.IO) {
         runCatching {
-            val base = normalizeBaseUrl(baseUrl)
+            val base = normalizeAndValidateBaseUrl(baseUrl)
             val lookupText = httpGetText("$base/tracks/youtube/$videoId")
             val lookup = json.decodeFromString<TrackLookupResponse>(lookupText)
 
@@ -118,17 +192,25 @@ class BackendClient(private val repository: OverlayRepository) {
         videoId: String,
         mode: String = "both",
         optionalFreeApiKey: String? = null,
+        onJobCreated: (String) -> Unit = {},
         onProgress: (percent: Int, message: String, liveSummary: String) -> Unit,
     ): Result<InstalledOverlayPackage> = withContext(Dispatchers.IO) {
         runCatching {
-            val base = normalizeBaseUrl(baseUrl)
+            val base = normalizeAndValidateBaseUrl(baseUrl)
             onProgress(5, "Buscando en la caché comunitaria (0 tokens)...", "")
 
             val cachedResult = downloadYouTubePackage(base, videoId)
             if (cachedResult.isSuccess) {
                 val pkg = cachedResult.getOrThrow()
-                onProgress(100, "Pista descargada al instante desde caché comunitaria.", pkg.manifest.summary)
-                return@runCatching pkg
+                val hasAd = pkg.manifest.segments.any { it.type == "ad" }
+                val hasDub = pkg.manifest.segments.any { it.type == "dialogue" }
+                val modeOk = (mode == "ad" && hasAd) ||
+                    (mode == "dub" && hasDub) ||
+                    (mode == "both" && pkg.manifest.mode == "both" && hasAd && hasDub)
+                if (modeOk) {
+                    onProgress(100, "Pista descargada al instante desde caché comunitaria.", pkg.manifest.summary)
+                    return@runCatching pkg
+                }
             }
 
             onProgress(10, "No está en caché. Solicitando análisis gratuito con Gemini...", "")
@@ -137,10 +219,15 @@ class BackendClient(private val repository: OverlayRepository) {
                 mode = mode,
                 ttsProvider = "device",
                 general = true,
-                geminiApiKey = optionalFreeApiKey?.takeIf { it.isNotBlank() },
+                dailyTokenLimit = repository.getDailyTokenLimit(),
             )
-            val jobRespText = httpPostJson("$base/jobs", json.encodeToString(payload))
+            val jobRespText = httpPostJson(
+                urlStr = "$base/jobs",
+                jsonBody = json.encodeToString(payload),
+                optionalFreeApiKey = optionalFreeApiKey,
+            )
             var job = json.decodeFromString<JobStatusResponse>(jobRespText)
+            onJobCreated(job.jobId)
             onProgress(
                 job.progressPercent.coerceIn(5, 95),
                 job.progressMessage.ifBlank { "En cola..." },
@@ -175,6 +262,9 @@ class BackendClient(private val repository: OverlayRepository) {
                 }
             }
 
+            if (job.status == "cancelled") {
+                error("Trabajo cancelado por el usuario.")
+            }
             if (job.status != "completed") {
                 error(job.progressMessage.ifBlank { "El servidor no pudo generar la pista." })
             }
@@ -193,17 +283,16 @@ class BackendClient(private val repository: OverlayRepository) {
         displayName: String,
         mode: String = "both",
         optionalFreeApiKey: String? = null,
+        onJobCreated: (String) -> Unit = {},
         onProgress: (percent: Int, message: String, liveSummary: String) -> Unit,
     ): Result<InstalledOverlayPackage> = withContext(Dispatchers.IO) {
         runCatching {
-            val base = normalizeBaseUrl(baseUrl)
+            val base = normalizeAndValidateBaseUrl(baseUrl)
             onProgress(8, "Enviando video local al servidor para análisis gratuito...", "")
             val encName = URLEncoder.encode(displayName.ifBlank { "video_local.mp4" }, "UTF-8")
             val encMode = URLEncoder.encode(mode, "UTF-8")
-            val keyParam = optionalFreeApiKey?.takeIf { it.isNotBlank() }?.let {
-                "&gemini_api_key=${URLEncoder.encode(it, "UTF-8")}"
-            }.orEmpty()
-            val uploadUrl = "$base/jobs/upload?filename=$encName&mode=$encMode$keyParam"
+            // Nunca transmitir gemini_api_key en la URL: va exclusivamente en el encabezado X-Gemini-Api-Key
+            val uploadUrl = "$base/jobs/upload?filename=$encName&mode=$encMode"
 
             val totalBytes = runCatching {
                 context.contentResolver.openAssetFileDescriptor(videoUri, "r")?.use { it.length } ?: -1L
@@ -221,6 +310,7 @@ class BackendClient(private val repository: OverlayRepository) {
                 readTimeout = 300_000
                 setRequestProperty("Content-Type", "application/octet-stream")
                 setRequestProperty("Connection", "close")
+                attachAuthHeaders(this, base = base, optionalFreeApiKey = optionalFreeApiKey)
             }
 
             val respText = try {
@@ -258,6 +348,7 @@ class BackendClient(private val repository: OverlayRepository) {
             }
 
             var job = json.decodeFromString<JobStatusResponse>(respText)
+            onJobCreated(job.jobId)
             onProgress(
                 job.progressPercent.coerceIn(15, 95),
                 job.progressMessage.ifBlank { "Analizando video local..." },
@@ -292,6 +383,9 @@ class BackendClient(private val repository: OverlayRepository) {
                 }
             }
 
+            if (job.status == "cancelled") {
+                error("Trabajo cancelado por el usuario.")
+            }
             if (job.status != "completed") {
                 error(job.progressMessage.ifBlank { "No se pudo procesar el video local." })
             }
@@ -303,14 +397,21 @@ class BackendClient(private val repository: OverlayRepository) {
         }
     }
 
-    private fun httpGetText(urlStr: String): String {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+    private fun httpGetText(urlStr: String, retryOn401: Boolean = true): String {
+        val parsed = URL(urlStr)
+        val base = "${parsed.protocol}://${parsed.authority}"
+        val conn = (parsed.openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 30_000
             readTimeout = 75_000
+            attachAuthHeaders(this, base = base, forceRefreshAuth = !retryOn401)
         }
         return try {
             val code = conn.responseCode
+            if (code == 401 && retryOn401) {
+                conn.disconnect()
+                return httpGetText(urlStr, retryOn401 = false)
+            }
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
             if (code !in 200..299) {
@@ -322,17 +423,34 @@ class BackendClient(private val repository: OverlayRepository) {
         }
     }
 
-    private fun httpPostJson(urlStr: String, jsonBody: String): String {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+    private fun httpPostJson(
+        urlStr: String,
+        jsonBody: String,
+        optionalFreeApiKey: String? = null,
+        retryOn401: Boolean = true,
+    ): String {
+        val parsed = URL(urlStr)
+        val base = "${parsed.protocol}://${parsed.authority}"
+        val conn = (parsed.openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
             connectTimeout = 30_000
             readTimeout = 75_000
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            attachAuthHeaders(
+                this,
+                base = base,
+                optionalFreeApiKey = optionalFreeApiKey,
+                forceRefreshAuth = !retryOn401,
+            )
         }
         return try {
             conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
+            if (code == 401 && retryOn401) {
+                conn.disconnect()
+                return httpPostJson(urlStr, jsonBody, optionalFreeApiKey, retryOn401 = false)
+            }
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
             if (code !in 200..299) {
@@ -344,14 +462,22 @@ class BackendClient(private val repository: OverlayRepository) {
         }
     }
 
-    private fun httpDownloadToFile(urlStr: String, outFile: File) {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+    private fun httpDownloadToFile(urlStr: String, outFile: File, retryOn401: Boolean = true) {
+        val parsed = URL(urlStr)
+        val base = "${parsed.protocol}://${parsed.authority}"
+        val conn = (parsed.openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 30_000
             readTimeout = 60_000
+            attachAuthHeaders(this, base = base, forceRefreshAuth = !retryOn401)
         }
         try {
             val code = conn.responseCode
+            if (code == 401 && retryOn401) {
+                conn.disconnect()
+                httpDownloadToFile(urlStr, outFile, retryOn401 = false)
+                return
+            }
             if (code !in 200..299) {
                 error("No se pudo descargar archivo (HTTP $code).")
             }

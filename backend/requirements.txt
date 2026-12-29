@@ -3,7 +3,8 @@ edge-tts
 imageio-ffmpeg
 python-dotenv
 pydantic
-yt-dlp
+yt-dlp>=2026.12.12
+bgutil-ytdlp-pot-provider==2.0.2
 faster-whisper
 fastapi
 uvicorn

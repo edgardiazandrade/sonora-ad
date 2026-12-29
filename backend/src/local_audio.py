@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import gc
+import os
 import subprocess
 import time
 from pathlib import Path
 
 import numpy as np
-from faster_whisper import WhisperModel
-from faster_whisper.vad import VadOptions, get_speech_timestamps
 
 from src.media import get_ffmpeg_exe
 
@@ -48,6 +48,8 @@ def detect_speech_intervals_vad(
     speech_pad_ms: int = 120,
 ) -> list[tuple[float, float]]:
     """Detecta localmente con Silero VAD los intervalos exactos donde hay voz humana real."""
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
     t0 = time.time()
     audio = _decode_audio_ffmpeg_16k(media_path)
     vad_opts = VadOptions(
@@ -74,24 +76,52 @@ def transcribe_local_whisper(
     model_size: str = "small",
     language: str | None = "ja",
 ) -> list[tuple[float, float, str]]:
-    """Transcribe localmente con faster-whisper (INT8 CPU) + Silero VAD para videos sin subtítulos."""
+    """Transcribe localmente con faster-whisper (INT8 CPU) + Silero VAD con límites de memoria configurables."""
+    from faster_whisper import WhisperModel
+
+    low_mem = (os.getenv("SONORA_LOW_MEMORY") or "0").strip().lower() in {"1", "true", "yes"}
+    raw_max_dur = (os.getenv("SONORA_MAX_WHISPER_DURATION_SEC") or ("300" if low_mem else "0")).strip()
+    try:
+        max_dur_sec = float(raw_max_dur)
+    except ValueError:
+        max_dur_sec = 300.0 if low_mem else 0.0
+
     t0 = time.time()
-    print(f"[Whisper local] Cargando modelo '{model_size}' (INT8 CPU + VAD)...")
     audio = _decode_audio_ffmpeg_16k(media_path)
-    model = WhisperModel(model_size, device="cpu", compute_type="int8")
-    segments_iter, info = model.transcribe(
-        audio,
-        language=language,
-        vad_filter=True,
-        beam_size=3,
+    duration_sec = len(audio) / 16000.0
+    if max_dur_sec > 0 and duration_sec > max_dur_sec:
+        del audio
+        gc.collect()
+        raise RuntimeError(
+            f"[Whisper local] Duración ({duration_sec:.0f}s) excede el límite seguro de memoria "
+            f"({max_dur_sec:.0f}s en SONORA_MAX_WHISPER_DURATION_SEC)."
+        )
+
+    effective_model = (os.getenv("SONORA_WHISPER_MODEL") or "").strip() or (
+        "tiny" if (low_mem and model_size == "small") else model_size
     )
-    results: list[tuple[float, float, str]] = []
-    for seg in segments_iter:
-        txt = seg.text.strip()
-        if txt:
-            results.append((round(seg.start, 2), round(seg.end, 2), txt))
-    print(
-        f"[Whisper local] Transcritos {len(results)} segmentos "
-        f"(idioma={info.language}) en {time.time() - t0:.1f}s."
-    )
-    return results
+    print(f"[Whisper local] Cargando modelo '{effective_model}' (INT8 CPU + VAD, low_mem={low_mem})...")
+    model = None
+    try:
+        model = WhisperModel(effective_model, device="cpu", compute_type="int8")
+        segments_iter, info = model.transcribe(
+            audio,
+            language=language,
+            vad_filter=True,
+            beam_size=1 if low_mem else 3,
+        )
+        results: list[tuple[float, float, str]] = []
+        for seg in segments_iter:
+            txt = seg.text.strip()
+            if txt:
+                results.append((round(seg.start, 2), round(seg.end, 2), txt))
+        print(
+            f"[Whisper local] Transcritos {len(results)} segmentos "
+            f"(idioma={info.language}) en {time.time() - t0:.1f}s."
+        )
+        return results
+    finally:
+        del audio
+        if model is not None:
+            del model
+        gc.collect()

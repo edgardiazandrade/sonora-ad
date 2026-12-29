@@ -19,8 +19,13 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from src.analyzer import EpisodeScript, Segment
-from src.config import DEFAULT_GEMINI_MODEL
-from src.media import get_ytdlp_cookie_args
+from src.config import DEFAULT_GEMINI_MODEL, get_gemini_model_candidates, resolve_gemini_model
+from src.media import get_ytdlp_js_runtime
+from src.pot_provider import (
+    classify_ytdlp_error,
+    get_ytdlp_pot_args,
+    log_ytdlp_diagnostic,
+)
 from src.gemini_quota import (
     GeminiQuotaLimitError,
     check_gemini_quota_before_call,
@@ -156,12 +161,8 @@ def fetch_youtube_subtitles(
     Devuelve (cues, lang_code, title, duration_sec, audio_is_spanish) o None si no hay subtítulos.
     """
     work_dir.mkdir(parents=True, exist_ok=True)
-    js_args: list[str] = []
-    if shutil.which("node"):
-        js_args = ["--js-runtimes", "node", "--remote-components", "ejs:github"]
-    elif shutil.which("deno"):
-        js_args = ["--js-runtimes", "deno", "--remote-components", "ejs:github"]
-    cookie_args = get_ytdlp_cookie_args()
+    _, js_args = get_ytdlp_js_runtime()
+    pot_args, pot_health = get_ytdlp_pot_args()
 
     # 1. Consultar metadatos ligeros (-J --skip-download) para elegir el mejor idioma disponible
     info_cmd = [
@@ -169,21 +170,32 @@ def fetch_youtube_subtitles(
         "-m",
         "yt_dlp",
         *js_args,
-        *cookie_args,
+        *pot_args,
+        "--socket-timeout",
+        "15",
+        "--retries",
+        "1",
         "--skip-download",
         "--no-playlist",
         "-J",
         url,
     ]
-    proc = subprocess.run(
-        info_cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=45,
-    )
+    try:
+        proc = subprocess.run(
+            info_cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=45,
+        )
+    except subprocess.TimeoutExpired:
+        log_ytdlp_diagnostic("subtitles:info", "network_timeout", "TimeoutExpired (45s) consultando metadatos.", pot_health)
+        return None
     if proc.returncode != 0 or not proc.stdout.strip():
+        combined_err = (proc.stderr or proc.stdout or "").strip()
+        cat, _, _ = classify_ytdlp_error(combined_err)
+        log_ytdlp_diagnostic("subtitles:info", cat, combined_err[-240:], pot_health)
         return None
 
     try:
@@ -245,7 +257,11 @@ def fetch_youtube_subtitles(
         "-m",
         "yt_dlp",
         *js_args,
-        *cookie_args,
+        *pot_args,
+        "--socket-timeout",
+        "15",
+        "--retries",
+        "1",
         "--skip-download",
         "--no-playlist",
         "--write-auto-subs" if is_auto else "--write-subs",
@@ -333,7 +349,7 @@ def build_script_from_youtube_subtitles(
         raise RuntimeError("Falta GEMINI_API_KEY en .env para traducir subtítulos de otro idioma.")
 
     client = genai.Client(api_key=api_key)
-    use_model = model or os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
+    use_model = resolve_gemini_model(model or os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL)
     translated_map: dict[int, str] = {}
     batch_summaries: list[str] = []
     batch_size = 60
@@ -343,9 +359,7 @@ def build_script_from_youtube_subtitles(
         f"en modo solo-texto con {use_model}..."
     )
 
-    candidate_models = list(
-        dict.fromkeys([use_model, "gemini-2.5-flash-lite", "gemini-2.5-flash"])
-    )
+    candidate_models = get_gemini_model_candidates(use_model)
 
     for b_start in range(0, len(cues), batch_size):
         batch = cues[b_start : b_start + batch_size]

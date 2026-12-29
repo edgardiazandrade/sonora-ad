@@ -159,24 +159,28 @@ def export_overlay_package(
     voice_wavs: dict[str, Path],
     clips_by_track: dict[str, list[dict[str, Any]]],
     source_url_override: str | None = None,
+    video_id_override: str | None = None,
 ) -> Path:
-    """Exporta un paquete ligero (manifest.json + pistas .opus) sin incluir el video original."""
+    """Exporta un paquete ligero (manifest.json + pistas .opus) sin incluir el video original ni rutas locales."""
     overlay_dir.mkdir(parents=True, exist_ok=True)
 
-    effective_url = (source_url_override or "").strip()
-    if not effective_url and raw_input.startswith(("http://", "https://")):
-        effective_url = raw_input.strip()
+    candidate_url = (source_url_override or "").strip()
+    if not candidate_url and raw_input.startswith(("http://", "https://")):
+        candidate_url = raw_input.strip()
+    # Nunca exponer rutas absolutas del servidor en manifest.json
+    effective_url = candidate_url if candidate_url.startswith(("http://", "https://")) else ""
 
     yt_id = extract_youtube_video_id(effective_url) if effective_url else None
+    clean_override = (video_id_override or "").strip()
     if yt_id:
         source_type = "youtube"
-        video_id = yt_id
+        video_id = clean_override or yt_id
     elif effective_url:
         source_type = "url"
-        video_id = re.sub(r"[^A-Za-z0-9_-]+", "_", title)[:48]
+        video_id = clean_override or re.sub(r"[^A-Za-z0-9_-]+", "_", title)[:48]
     else:
         source_type = "local"
-        video_id = re.sub(r"[^A-Za-z0-9_-]+", "_", title)[:48]
+        video_id = clean_override or re.sub(r"[^A-Za-z0-9_-]+", "_", title)[:48]
 
     tracks_meta: dict[str, dict[str, Any]] = {}
     ducking_by_track: dict[str, list[dict[str, Any]]] = {}

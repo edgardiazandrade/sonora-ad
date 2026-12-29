@@ -5,9 +5,11 @@ import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.Uri
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -72,6 +74,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
@@ -236,14 +239,27 @@ fun PlayerScreen(
         }
     }
 
-    // Reloj para modo solo audio (respaldo Error 150/101 de YouTube)
-    LaunchedEffect(manualAudioOnlyMode, isPlaying) {
+    // Reloj para modo solo audio (respaldo Error 150/101 de YouTube):
+    // Usa la posición REAL de ExoPlayer cuando hay pista de audio pre-generada;
+    // en modo guion TTS independiente usa elapsedRealtime y aclara que NO hay sincronización con YouTube externo.
+    LaunchedEffect(manualAudioOnlyMode, isPlaying, selectedTrack) {
         if (manualAudioOnlyMode) {
             syncController.onVideoStateChanged(isPlaying)
+            val useRealAudioClock = !selectedTrack.startsWith("tts_") && selectedTrack != "original"
+            var lastWallMs = SystemClock.elapsedRealtime()
             while (manualAudioOnlyMode && isPlaying) {
                 delay(200L)
-                currentSecond += 0.2f
-                syncController.onVideoTimeUpdate(currentSecond)
+                if (useRealAudioClock) {
+                    val realSec = syncController.audioPlayer.currentPosition / 1000f
+                    currentSecond = realSec
+                    syncController.onVideoTimeUpdate(realSec)
+                } else {
+                    val nowMs = SystemClock.elapsedRealtime()
+                    val deltaSec = ((nowMs - lastWallMs).coerceIn(0L, 1000L)) / 1000f
+                    lastWallMs = nowMs
+                    currentSecond += deltaSec
+                    syncController.onVideoTimeUpdate(currentSecond)
+                }
             }
         }
     }
@@ -534,7 +550,12 @@ fun PlayerScreen(
                                     text = if (manualAudioOnlyMode) {
                                         val m = (currentSecond / 60).toInt()
                                         val s = (currentSecond % 60).toInt()
-                                        "Modo solo audio sincronizado (%02d:%02d)".format(m, s)
+                                        val isPreRenderedAudio = !selectedTrack.startsWith("tts_") && selectedTrack != "original"
+                                        if (isPreRenderedAudio) {
+                                            "Modo solo audio (%02d:%02d) — posición real de pista de audio. Sin sincronización automática con la app externa de YouTube.".format(m, s)
+                                        } else {
+                                            "Modo solo audio independiente (%02d:%02d) — YouTube externo no permite leer su posición; el guion avanza de forma independiente.".format(m, s)
+                                        }
                                     } else {
                                         ytPlayerError ?: ""
                                     },
@@ -774,19 +795,19 @@ fun PlayerScreen(
                         expanded = syncExpanded,
                         onToggle = { syncExpanded = !syncExpanded },
                     ) {
-                        // Mejora 1: Interruptor de Modo AD Extendida
+                        // Interruptor accesible de Modo AD Extendida (un solo foco TalkBack, sin acciones duplicadas)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
-                                    extendedAdEnabled = !extendedAdEnabled
-                                    onToggleExtendedAd(extendedAdEnabled)
-                                }
-                                .padding(vertical = 6.dp)
-                                .semantics {
-                                    contentDescription = "Modo AD Extendida. Pausa el video automáticamente si una descripción es larga. " +
-                                        if (extendedAdEnabled) "Activado" else "Desactivado"
-                                },
+                                .toggleable(
+                                    value = extendedAdEnabled,
+                                    role = Role.Switch,
+                                    onValueChange = {
+                                        extendedAdEnabled = it
+                                        onToggleExtendedAd(it)
+                                    },
+                                )
+                                .padding(vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
@@ -805,10 +826,7 @@ fun PlayerScreen(
                             Spacer(Modifier.width(8.dp))
                             Switch(
                                 checked = extendedAdEnabled,
-                                onCheckedChange = {
-                                    extendedAdEnabled = it
-                                    onToggleExtendedAd(it)
-                                },
+                                onCheckedChange = null,
                             )
                         }
 

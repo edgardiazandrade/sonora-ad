@@ -24,7 +24,37 @@ VOICE_PROFILES: dict[str, str] = {
     "narrator_story": VOICE_MX_FEMALE,
 }
 
-DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite"
+GEMINI_MODEL_FALLBACKS: tuple[str, ...] = (
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+)
+RETIRED_OR_INVALID_GEMINI_MODELS: frozenset[str] = frozenset(
+    {
+        "gemini-1.5-flash",
+        "gemini-1.5-pro",
+        "gemini-2.0-flash",
+        "gemini-2.0-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+        "gemini-helium",
+    }
+)
+
+
+def resolve_gemini_model(preferred: str | None = None) -> str:
+    """Devuelve un modelo Gemini vigente, sustituyendo modelos retirados o internos."""
+    cand = (preferred or "").strip()
+    if not cand or cand in RETIRED_OR_INVALID_GEMINI_MODELS:
+        return DEFAULT_GEMINI_MODEL
+    return cand
+
+
+def get_gemini_model_candidates(preferred: str | None = None) -> list[str]:
+    """Lista ordenada y deduplicada de modelos Gemini vigentes con respaldo centralizado."""
+    primary = resolve_gemini_model(preferred)
+    return list(dict.fromkeys([primary, *GEMINI_MODEL_FALLBACKS]))
 
 
 def get_voice_for_profile(profile: str, speaker_index: int = 0, use_azure: bool = False) -> str:

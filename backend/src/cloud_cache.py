@@ -63,3 +63,41 @@ def restore_manifest_from_r2(video_id: str, target_dir: Path) -> Path | None:
     except Exception:
         out_path.unlink(missing_ok=True)
     return None
+
+
+def sync_json_state_to_r2(state_key: str, payload: dict[str, Any]) -> bool:
+    """Respalda estado JSON (ej. cuotas diarias) en Cloudflare R2 para persistir entre reinicios de Render."""
+    import json
+
+    cfg = _get_r2_client()
+    if cfg is None:
+        return False
+    client, bucket = cfg
+    try:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        client.put_object(
+            Bucket=bucket,
+            Key=f"state/{state_key}.json",
+            Body=body,
+            ContentType="application/json",
+        )
+        return True
+    except Exception:
+        return False
+
+
+def load_json_state_from_r2(state_key: str) -> dict[str, Any] | None:
+    """Recupera estado JSON desde Cloudflare R2 si el disco local se reinició."""
+    import json
+
+    cfg = _get_r2_client()
+    if cfg is None:
+        return None
+    client, bucket = cfg
+    try:
+        obj = client.get_object(Bucket=bucket, Key=f"state/{state_key}.json")
+        raw = obj["Body"].read().decode("utf-8", errors="replace")
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None

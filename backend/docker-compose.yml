@@ -1,0 +1,46 @@
+services:
+  bgutil-provider:
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
+    container_name: sonora-bgutil-provider
+    restart: unless-stopped
+    init: true
+    # Sin bloque 'ports:' para NO exponer públicamente el puerto 4416
+    networks:
+      - sonora_internal
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4416/ping').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  sonora-backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sonora-ad-backend
+    restart: unless-stopped
+    depends_on:
+      bgutil-provider:
+        condition: service_healthy
+    ports:
+      - "${HOST_PORT:-8000}:7860"
+    env_file:
+      - .env
+    environment:
+      - PORT=7860
+      - POT_PROVIDER_EXTERNAL=1
+      - POT_PROVIDER_URL=http://bgutil-provider:4416
+      - POT_PROVIDER_ENABLED=1
+      - SONORA_LOW_MEMORY=0
+      - SONORA_MAX_QUEUE_SIZE=15
+      - SONORA_MAX_WHISPER_DURATION_SEC=0
+      - SONORA_TRUST_PROXY_HOPS=1
+    volumes:
+      - ./cache_overlays:/app/cache_overlays
+    networks:
+      - sonora_internal
+
+networks:
+  sonora_internal:
+    driver: bridge

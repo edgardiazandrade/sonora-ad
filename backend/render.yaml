@@ -1,9 +1,11 @@
 services:
   - type: web
-    name: audiodub-ad-backend
+    name: sonora-ad
     runtime: docker
     plan: free
+    rootDir: backend
     dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
     envVars:
       - key: PORT
         value: "10000"
@@ -13,3 +15,31 @@ services:
         value: "800000"
       - key: GEMINI_DAILY_MAX_REQUESTS
         value: "200"
+      - key: POT_PROVIDER_URL
+        value: "http://127.0.0.1:4416"
+      - key: POT_PROVIDER_ENABLED
+        value: "1"
+      - key: BGUTIL_MAX_OLD_SPACE_MB
+        value: "128"
+      - key: SONORA_LOW_MEMORY
+        value: "1"
+      - key: SONORA_MAX_QUEUE_SIZE
+        value: "5"
+      - key: SONORA_MAX_WHISPER_DURATION_SEC
+        value: "300"
+      - key: SONORA_MAX_UPLOAD_MB
+        value: "150"
+      - key: SONORA_JOB_TIMEOUT_SEC
+        value: "900"
+      - key: SONORA_TRUST_PROXY_HOPS
+        value: "1"
+      - key: SONORA_ALLOW_LEGACY_PUBLIC_JOBS
+        value: "0"
+      - key: R2_ENDPOINT_URL
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BUCKET
+        sync: false
