@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from src.analyzer import EpisodeScript, Segment
 from src.config import DEFAULT_GEMINI_MODEL
+from src.media import get_ytdlp_cookie_args
 from src.gemini_quota import (
     GeminiQuotaLimitError,
     check_gemini_quota_before_call,
@@ -160,6 +161,7 @@ def fetch_youtube_subtitles(
         js_args = ["--js-runtimes", "node", "--remote-components", "ejs:github"]
     elif shutil.which("deno"):
         js_args = ["--js-runtimes", "deno", "--remote-components", "ejs:github"]
+    cookie_args = get_ytdlp_cookie_args()
 
     # 1. Consultar metadatos ligeros (-J --skip-download) para elegir el mejor idioma disponible
     info_cmd = [
@@ -167,6 +169,7 @@ def fetch_youtube_subtitles(
         "-m",
         "yt_dlp",
         *js_args,
+        *cookie_args,
         "--skip-download",
         "--no-playlist",
         "-J",
@@ -242,6 +245,7 @@ def fetch_youtube_subtitles(
         "-m",
         "yt_dlp",
         *js_args,
+        *cookie_args,
         "--skip-download",
         "--no-playlist",
         "--write-auto-subs" if is_auto else "--write-subs",

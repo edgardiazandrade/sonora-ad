@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import base64
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import imageio_ffmpeg
@@ -187,6 +190,30 @@ def make_analysis_clip(
     return output_path
 
 
+def get_ytdlp_cookie_args() -> list[str]:
+    """Devuelve ['--cookies', path] si hay cookies de YouTube configuradas (Secret File o env var)."""
+    for candidate in (Path("/etc/secrets/cookies.txt"), Path("cookies.txt")):
+        if candidate.is_file() and candidate.stat().st_size > 20:
+            return ["--cookies", str(candidate)]
+
+    raw_b64 = (os.getenv("YOUTUBE_COOKIES_B64") or "").strip()
+    raw_txt = (os.getenv("YOUTUBE_COOKIES_TXT") or "").strip()
+    content = ""
+    if raw_b64:
+        try:
+            content = base64.b64decode(raw_b64).decode("utf-8", errors="replace")
+        except Exception:
+            content = ""
+    elif raw_txt:
+        content = raw_txt.replace("\\n", "\n")
+
+    if content and len(content) > 20:
+        tmp_cookie = Path(tempfile.gettempdir()) / "sonora_yt_cookies.txt"
+        tmp_cookie.write_text(content, encoding="utf-8")
+        return ["--cookies", str(tmp_cookie)]
+    return []
+
+
 def download_from_url(url: str, output_dir: Path) -> Path:
     """Descarga un video ligero (<=480p) a MP4 usando yt-dlp con respaldo automático de cliente."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -202,12 +229,15 @@ def download_from_url(url: str, output_dir: Path) -> Path:
     elif shutil.which("deno"):
         js_args = ["--js-runtimes", "deno", "--remote-components", "ejs:github"]
 
+    cookie_args = get_ytdlp_cookie_args()
+
     # Solo necesitamos <=480p para análisis con Gemini (5x más rápido y evita errores de streams 4K/SABR)
     attempts = [
         (
             "estándar <=480p",
             [
                 *js_args,
+                *cookie_args,
                 "-f",
                 "bv*[height<=480]+ba/b[height<=480]/bv*+ba/b",
                 "--no-playlist",
@@ -218,9 +248,24 @@ def download_from_url(url: str, output_dir: Path) -> Path:
             ],
         ),
         (
+            "cliente alterno tv/web_safari",
+            [
+                *js_args,
+                *cookie_args,
+                "--extractor-args",
+                "youtube:player_client=tv_embedded,web_safari,ios",
+                "-f",
+                "bv*[height<=480]+ba/b[height<=480]/bv*+ba/b",
+                "--no-playlist",
+                "--retries",
+                "2",
+            ],
+        ),
+        (
             "respaldo automático",
             [
                 *js_args,
+                *cookie_args,
                 "--no-playlist",
                 "--retries",
                 "3",
