@@ -369,7 +369,7 @@ def download_from_url(url: str, output_dir: Path, timeout_sec: int = 180) -> Pat
         last_category, last_friendly, is_retryable = classify_ytdlp_error(combined_err)
         log_ytdlp_diagnostic(f"download:{label}", last_category, last_err, pot_health)
 
-        # No reintentar videos privados, con restricción de edad, geobloqueo o DRM
+        # No reintentar videos restringidos ni bloqueos bot_check inequívocos (evita esperas y solicitudes inútiles)
         if not is_retryable:
             break
         if idx < len(attempts) - 1:
@@ -379,8 +379,8 @@ def download_from_url(url: str, output_dir: Path, timeout_sec: int = 180) -> Pat
             f"[yt-dlp:{last_category}] {last_friendly} ({last_err or 'código 1'})"
         )
 
-    # Si salimos del loop con break por error no reintentable
-    if last_category == "video_restricted" and not (set(output_dir.glob("*.mp4")) - before):
+    # Si salimos del loop con break por error no reintentable (video_restricted o bot_check)
+    if last_category in ("video_restricted", "bot_check") and not (set(output_dir.glob("*.mp4")) - before):
         raise RuntimeError(f"[yt-dlp:{last_category}] {last_friendly} ({last_err})")
 
     after = set(output_dir.glob("*.mp4"))

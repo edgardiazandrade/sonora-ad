@@ -20,6 +20,7 @@ from src.mixer import (
 )
 from src.overlay_exporter import export_overlay_package, extract_youtube_video_id
 from src.tts import get_active_tts_provider, synthesize_segments
+from src.youtube_adapter import analyze_youtube_direct_url
 from src.yt_subtitles import build_script_from_youtube_subtitles, fetch_youtube_subtitles
 
 
@@ -71,7 +72,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--model",
         default=None,
-        help="Modelo de Gemini a usar (opcional; por defecto usa GEMINI_MODEL o gemini-2.5-flash-lite).",
+        help="Modelo de Gemini a usar (opcional; por defecto usa GEMINI_MODEL o gemini-3.5-flash-lite).",
     )
     parser.add_argument(
         "--chunk-minutes",
@@ -120,6 +121,11 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Identificador único explícito para manifest.json (evita colisiones en videos locales).",
     )
+    parser.add_argument(
+        "--use-legacy-ytdlp",
+        action="store_true",
+        help="Fuerza la ruta clásica con yt-dlp en lugar del adaptador directo de Gemini para YouTube.",
+    )
     return parser.parse_args()
 
 
@@ -159,8 +165,173 @@ def main() -> int:
     work_dir = output_dir / "work"
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Prioridad a subtítulos de YouTube (ahorra ~98%-100% de tokens de Gemini)
+    # 1. Ruta directa para URLs públicas de YouTube vía Gemini Developer API (sin yt-dlp, bgutil, QuickJS ni FFmpeg)
     raw_input: str = args.input.strip()
+    yt_video_id = extract_youtube_video_id(raw_input) if raw_input.startswith(("http://", "https://")) else None
+    if (
+        yt_video_id is not None
+        and args.export_overlay
+        and args.script is None
+        and not args.demo_script
+        and not args.use_legacy_ytdlp
+    ):
+        print(f"[1/5] URL de YouTube detectada ({yt_video_id}); usando YouTubeAdapter directo a Gemini (sin yt-dlp)...")
+        script, yt_info, model_used = analyze_youtube_direct_url(
+            raw_input,
+            mode=mode,  # type: ignore[arg-type]
+            model=args.model,
+            chunk_sec=360,
+            fps=0.5,
+            general_video=args.general,
+            work_dir=work_dir,
+        )
+        suffix_by_mode = {"dub": "dub_script.json", "ad": "ad_script.json", "both": "script.json"}
+        script_json_path = output_dir / f"{yt_info.video_id}_{suffix_by_mode[mode]}"
+        script_json_path.write_text(script.model_dump_json(indent=2), encoding="utf-8")
+
+        overlay_dir = (
+            args.output_file.resolve()
+            if args.output_file
+            else (output_dir / f"{yt_info.video_id}_overlay")
+        )
+
+        if args.tts_provider == "device":
+            from src.analyzer import EpisodeScript, Segment
+            from src.tts import _clean_spanish_text, _resolve_overlaps
+
+            print("[4/5] Modo TTS del dispositivo (ruta directa sin video local): limpiando y alineando segmentos...")
+            virtual_clips: list[dict] = []
+            forbidden_dialogues: list[tuple[float, float]] = []
+            for seg in script.segments:
+                if mode == "ad" and seg.type == "dialogue":
+                    forbidden_dialogues.append((max(0.0, seg.start_sec), max(seg.start_sec + 0.2, seg.end_sec)))
+                    continue
+                cleaned = _clean_spanish_text(seg.text or "")
+                if not cleaned:
+                    continue
+                words = max(1, len(cleaned.split()))
+                est_dur = max(0.8, round(words / 2.7, 2))
+                virtual_clips.append(
+                    {
+                        "type": seg.type,
+                        "start_sec": max(0.0, float(seg.start_sec)),
+                        "end_sec": max(float(seg.start_sec) + est_dur, float(seg.end_sec)),
+                        "duration_sec": est_dur,
+                        "speaker_id": seg.speaker_id,
+                        "character_name": seg.character_name,
+                        "voice_profile": seg.voice_profile,
+                        "emotion": getattr(seg, "emotion", "neutral"),
+                        "is_thought": bool(getattr(seg, "is_thought", False)),
+                        "text": cleaned,
+                    }
+                )
+            aligned_clips = _resolve_overlaps(
+                virtual_clips,
+                extra_forbidden_intervals=forbidden_dialogues,
+                retempo_files=False,
+            )
+            max_dur = max(1.0, float(yt_info.duration_sec))
+            aligned_segments = []
+            for c in aligned_clips:
+                s_sec = round(max(0.0, min(max_dur - 0.2, float(c["start_sec"]))), 2)
+                e_sec = round(min(max_dur, max(s_sec + 0.2, s_sec + float(c["duration_sec"]))), 2)
+                aligned_segments.append(
+                    Segment(
+                        type=c["type"],
+                        start_sec=s_sec,
+                        end_sec=e_sec,
+                        speaker_id=c["speaker_id"],
+                        character_name=c["character_name"],
+                        voice_profile=c["voice_profile"],
+                        emotion=c["emotion"],
+                        is_thought=c["is_thought"],
+                        text=c["text"],
+                    )
+                )
+            script = EpisodeScript(summary=script.summary, segments=aligned_segments)
+
+            print("[5/5] Exportando manifest.json compatible (0 descargas de video)...")
+            manifest_path = export_overlay_package(
+                overlay_dir,
+                raw_input=raw_input,
+                title=yt_info.title,
+                duration_sec=yt_info.duration_sec,
+                mode=mode,
+                script=script,
+                voice_wavs={},
+                clips_by_track={},
+                source_url_override=args.source_url or yt_info.canonical_url,
+                video_id_override=args.video_id_override or yt_info.video_id,
+            )
+            _cleanup_heavy_temp_files(work_dir)
+            total_elapsed = time.time() - t_total_start
+            print(
+                f"\n¡Listo en {total_elapsed:.1f}s! Paquete YouTube directo ({model_used}) generado en {manifest_path}"
+            )
+            return 0
+
+        # Ruta TTS cloud en overlay sin video local
+        detected_provider, _, _ = get_active_tts_provider()
+        provider = args.tts_provider if args.tts_provider != "auto" else detected_provider
+        print(f"[4/5] Sintetizando voces cloud ({provider.upper()}) desde guion YouTube directo...")
+        clips = synthesize_segments(
+            script,
+            work_dir / f"tts_{mode}_{provider}_v3",
+            only_ad=(mode == "ad"),
+            external_speech_intervals=None,
+            tts_provider_override=args.tts_provider,
+        )
+        dialogue_clips = [c for c in clips if c["type"] == "dialogue"]
+        ad_clips = [c for c in clips if c["type"] == "ad"]
+        if not clips:
+            raise RuntimeError(
+                f"[tts:{provider}] No se pudo sintetizar ningún clip de audio para el guion de YouTube."
+            )
+        voice_wavs: dict[str, Path] = {}
+        clips_by_track: dict[str, list[dict]] = {}
+        if mode == "dub":
+            w = work_dir / "voices_dub_only.wav"
+            build_voice_track(dialogue_clips, yt_info.duration_sec, w)
+            voice_wavs["dub"] = w
+            clips_by_track["dub"] = dialogue_clips
+        elif mode == "ad":
+            w = work_dir / "voices_ad_only.wav"
+            build_voice_track(ad_clips, yt_info.duration_sec, w)
+            voice_wavs["ad"] = w
+            clips_by_track["ad"] = ad_clips
+        else:
+            if dialogue_clips:
+                w_dub = work_dir / "voices_dub.wav"
+                build_voice_track(dialogue_clips, yt_info.duration_sec, w_dub)
+                voice_wavs["dub"] = w_dub
+                clips_by_track["dub"] = dialogue_clips
+            if ad_clips:
+                w_ad = work_dir / "voices_ad.wav"
+                build_voice_track(ad_clips, yt_info.duration_sec, w_ad)
+                voice_wavs["ad"] = w_ad
+                clips_by_track["ad"] = ad_clips
+            w_both = work_dir / "voices_dub_ad.wav"
+            build_voice_track(clips, yt_info.duration_sec, w_both)
+            voice_wavs["dub_ad"] = w_both
+            clips_by_track["dub_ad"] = clips
+
+        print("[5/5] Exportando paquete overlay desde guion YouTube directo...")
+        manifest_path = export_overlay_package(
+            overlay_dir,
+            raw_input=raw_input,
+            title=yt_info.title,
+            duration_sec=yt_info.duration_sec,
+            mode=mode,
+            script=script,
+            voice_wavs=voice_wavs,
+            clips_by_track=clips_by_track,
+            source_url_override=args.source_url or yt_info.canonical_url,
+            video_id_override=args.video_id_override or yt_info.video_id,
+        )
+        _cleanup_heavy_temp_files(work_dir)
+        return 0
+
+    # 1b. Ruta clásica (archivos locales o --use-legacy-ytdlp explícito)
     yt_sub_script = None
     yt_sub_title: str | None = None
     yt_sub_duration: float = 0.0

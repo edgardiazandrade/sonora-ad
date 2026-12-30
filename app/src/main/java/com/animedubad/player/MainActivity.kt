@@ -31,6 +31,7 @@ import com.animedubad.player.data.BackendClient
 import com.animedubad.player.data.CatalogItem
 import com.animedubad.player.data.InstalledOverlayPackage
 import com.animedubad.player.data.OverlayRepository
+import com.animedubad.player.data.UserFacingNetworkException
 import com.animedubad.player.data.YouTubeUrlParser
 import com.animedubad.player.ui.HomeScreen
 import com.animedubad.player.ui.LoadingScreen
@@ -370,10 +371,13 @@ class MainActivity : ComponentActivity() {
                                 sendVideoReadyNotification(downloaded.manifest.title)
                                 readyPackageForPlayer = downloaded
                             }.onFailure { err ->
-                                val msg = err.message ?: "Error al conectar con el servidor ($serverUrl)."
-                                loadingError = msg
-                                lastErrorLog = msg
-                                repository.saveLastErrorLog(msg)
+                                val userMsg = (err as? UserFacingNetworkException)?.userMessage
+                                    ?: BackendClient.formatNetworkError(err)
+                                val techMsg = (err as? UserFacingNetworkException)?.technicalDetail
+                                    ?: (err.message ?: err.toString())
+                                loadingError = userMsg
+                                lastErrorLog = techMsg
+                                repository.saveLastErrorLog(techMsg)
                             }
                         }
 
@@ -448,10 +452,13 @@ class MainActivity : ComponentActivity() {
                                 sendVideoReadyNotification(downloaded.manifest.title)
                                 readyPackageForPlayer = downloaded
                             }.onFailure { err ->
-                                val msg = err.message ?: "Error al procesar video local en el servidor ($serverUrl)."
-                                loadingError = msg
-                                lastErrorLog = msg
-                                repository.saveLastErrorLog(msg)
+                                val userMsg = (err as? UserFacingNetworkException)?.userMessage
+                                    ?: BackendClient.formatNetworkError(err)
+                                val techMsg = (err as? UserFacingNetworkException)?.technicalDetail
+                                    ?: (err.message ?: err.toString())
+                                loadingError = userMsg
+                                lastErrorLog = techMsg
+                                repository.saveLastErrorLog(techMsg)
                             }
                         }
 

@@ -307,8 +307,12 @@ class SonoraSecurityAndPipelineTests(unittest.TestCase):
 
     # 10. Modelos Gemini, manifest sin rutas absolutas y clasificación de errores
     def test_10_models_manifest_and_errors(self) -> None:
-        self.assertEqual(resolve_gemini_model("gemini-3.5-flash-lite"), "gemini-2.5-flash-lite")
-        self.assertIn("gemini-2.5-flash", get_gemini_model_candidates())
+        self.assertEqual(resolve_gemini_model("gemini-2.5-flash-lite"), "gemini-3.5-flash-lite")
+        self.assertEqual(resolve_gemini_model("gemini-3.5-flash-lite"), "gemini-3.5-flash-lite")
+        cands = get_gemini_model_candidates()
+        self.assertEqual(cands[0], "gemini-3.5-flash-lite")
+        self.assertIn("gemini-3.5-flash", cands)
+        self.assertIn("gemini-2.5-flash", cands)
         demo = EpisodeScript(
             summary="Prueba",
             segments=[
@@ -331,6 +335,23 @@ class SonoraSecurityAndPipelineTests(unittest.TestCase):
         self.assertIsNone(m["source_url"])
         self.assertEqual(m["video_id"], "local_file_123456789012")
         self.assertEqual(classify_ytdlp_error("ERROR: Private video")[0], "video_restricted")
+
+    # 11. bot_check detiene reintentos redundantes en download_from_url (solo 1 intento)
+    def test_11_bot_check_stops_redundant_retries(self) -> None:
+        cat, _, retryable = classify_ytdlp_error("ERROR: [youtube] jcG7KS7sPwl: Sign in to confirm you're not a bot")
+        self.assertEqual((cat, retryable), ("bot_check", False))
+
+        from src.media import download_from_url
+
+        fake_proc = mock.MagicMock()
+        fake_proc.returncode = 1
+        fake_proc.stderr = "ERROR: [youtube] jcG7KS7sPwl: Sign in to confirm you're not a bot"
+        fake_proc.stdout = ""
+        with mock.patch("src.media.subprocess.run", return_value=fake_proc) as m_run:
+            with self.assertRaises(RuntimeError) as ctx:
+                download_from_url("https://www.youtube.com/watch?v=jcG7KS7sPwl", _TEST_TMP / "bot_test")
+            self.assertIn("[yt-dlp:bot_check]", str(ctx.exception))
+            self.assertEqual(m_run.call_count, 1)
 
 
 if __name__ == "__main__":

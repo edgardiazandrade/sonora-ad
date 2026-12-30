@@ -133,9 +133,39 @@ class SonoraUnitTests {
     }
 
     @Test
-    fun spanishErrorMessages_translateUnknownHostException() {
-        val msg = BackendClient.formatNetworkError(UnknownHostException("sonora-ad.onrender.com"))
-        assertTrue(msg.contains("No se pudo encontrar el servidor"))
+    fun spanishErrorMessages_translateBotCheckRestrictedNetworkAndUnknown() {
+        val rawBot = "Error temporal: RuntimeError: [yt-dlp:bot_check] YouTube aplicó una verificación antibot temporal (ERROR: [youtube] jcG7KS7sPwl: Sign in)"
+        val botMsg = BackendClient.formatNetworkError(IllegalStateException(rawBot))
+        assertEquals(
+            "YouTube está solicitando una verificación temporal. " +
+                "El servidor no pudo obtener el video. " +
+                "Intenta nuevamente más tarde o utiliza un archivo local.",
+            botMsg,
+        )
+        assertFalse(botMsg.contains("RuntimeError"))
+        assertFalse(botMsg.contains("yt-dlp"))
+
+        val rawRestricted = "RuntimeError: [yt-dlp:video_restricted] Private video"
+        val restrictedMsg = BackendClient.formatNetworkError(IllegalStateException(rawRestricted))
+        assertEquals(
+            "Este video tiene restricciones de acceso o no está disponible públicamente en YouTube.",
+            restrictedMsg,
+        )
+
+        val netMsg = BackendClient.formatNetworkError(UnknownHostException("sonora-ad.onrender.com"))
+        assertTrue(netMsg.contains("No se pudo encontrar el servidor"))
+        assertFalse(netMsg.contains("UnknownHostException"))
+
+        val rawUnknown = "Traceback (most recent call last): File \"/app/server.py\", line 42: RuntimeError"
+        val unknownMsg = BackendClient.formatNetworkError(RuntimeException(rawUnknown))
+        assertTrue(unknownMsg.contains("Ajustes"))
+        assertFalse(unknownMsg.contains("/app/server.py"))
+        assertFalse(unknownMsg.contains("Traceback"))
+
+        // Verificar que UserFacingNetworkException separa mensaje de usuario y detalle técnico para Ajustes
+        val wrapped = com.animedubad.player.data.UserFacingNetworkException(botMsg, rawBot)
+        assertEquals(botMsg, BackendClient.formatNetworkError(wrapped))
+        assertEquals(rawBot, wrapped.technicalDetail)
     }
 
     @Test

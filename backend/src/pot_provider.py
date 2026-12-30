@@ -180,7 +180,7 @@ def classify_ytdlp_error(raw_output: str) -> tuple[str, str, bool]:
         return (
             "bot_check",
             "YouTube aplicó una verificación antibot temporal sobre la IP del servidor.",
-            True,
+            False,
         )
 
     # 4. Error HTTP 403 Forbidden

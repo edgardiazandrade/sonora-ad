@@ -24,9 +24,10 @@ VOICE_PROFILES: dict[str, str] = {
     "narrator_story": VOICE_MX_FEMALE,
 }
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_MODEL_FALLBACKS: tuple[str, ...] = (
-    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
     "gemini-2.5-flash",
 )
 RETIRED_OR_INVALID_GEMINI_MODELS: frozenset[str] = frozenset(
@@ -35,8 +36,7 @@ RETIRED_OR_INVALID_GEMINI_MODELS: frozenset[str] = frozenset(
         "gemini-1.5-pro",
         "gemini-2.0-flash",
         "gemini-2.0-flash-lite",
-        "gemini-3.5-flash-lite",
-        "gemini-3.8-flash",
+        "gemini-2.5-flash-lite",
         "gemini-4-hydrogen",
         "gemini-helium",
     }

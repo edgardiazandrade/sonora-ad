@@ -398,20 +398,43 @@ def _resolve_overlaps(
 
     # 1. Evitar que diálogos consecutivos choquen
     kept_dialogues: list[dict[str, Any]] = []
+    shifted_dialogues = 0
     for clip in dialogues:
         if kept_dialogues:
             prev = kept_dialogues[-1]
             prev_end = prev["start_sec"] + prev["duration_sec"]
             if prev_end > clip["start_sec"] - 0.05:
                 avail_prev = clip["start_sec"] - prev["start_sec"] - 0.05
-                if retempo_files and avail_prev >= 0.45:
-                    prev["duration_sec"] = _retempo_wav(prev["wav_path"], avail_prev, max_tempo=1.28)
+                if avail_prev >= 0.45:
+                    if retempo_files:
+                        prev["duration_sec"] = _retempo_wav(prev["wav_path"], avail_prev, max_tempo=1.28)
+                    else:
+                        # En modo TTS del dispositivo, simular ajuste de velocidad hasta 1.28x (como SyncController)
+                        prev["duration_sec"] = round(
+                            max(prev["duration_sec"] / 1.28, min(prev["duration_sec"], avail_prev)),
+                            2,
+                        )
+                    prev["end_sec"] = round(prev["start_sec"] + prev["duration_sec"], 2)
                     prev_end = prev["start_sec"] + prev["duration_sec"]
                 if prev_end > clip["start_sec"]:
                     overlap = prev_end - clip["start_sec"]
-                    shift = min(0.35, overlap + 0.05)
-                    clip["start_sec"] = round(clip["start_sec"] + shift, 2)
+                    if retempo_files:
+                        shift = min(0.35, overlap + 0.05)
+                    else:
+                        # Sin archivos WAV: evitar solapamientos residuales en la cola secuencial de Android TTS
+                        shift = overlap + 0.05
+                    new_start = round(clip["start_sec"] + shift, 2)
+                    if shift > 2.5:
+                        print(
+                            f"[TTS] Aviso: diálogo desplazado +{shift:.2f}s para evitar solapamiento "
+                            f"({clip.get('character_name', clip.get('speaker_id', 'Voz'))} @ {clip['start_sec']:.1f}s)."
+                        )
+                    clip["start_sec"] = new_start
+                    clip["end_sec"] = round(new_start + clip["duration_sec"], 2)
+                    shifted_dialogues += 1
         kept_dialogues.append(clip)
+    if shifted_dialogues:
+        print(f"[TTS] Diálogos ajustados para evitar solapamientos: {shifted_dialogues}.")
 
     # 2. Construir intervalos prohibidos con margen limpio de 0.15s antes y después de cada diálogo
     margin = 0.15

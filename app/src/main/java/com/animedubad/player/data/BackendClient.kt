@@ -83,6 +83,16 @@ data class RegisterClientResponse(
 )
 
 /**
+ * Separa el mensaje claro en español mostrado al usuario del detalle técnico
+ * conservado exclusivamente en el registro de Ajustes (lastErrorLog).
+ */
+class UserFacingNetworkException(
+    val userMessage: String,
+    val technicalDetail: String,
+    cause: Throwable? = null,
+) : IOException(userMessage, cause)
+
+/**
  * Política de reintentos controlada:
  * - Para operaciones idempotentes (GET, /auth/register, descargas): reintenta errores transitorios de red.
  * - Para POST /jobs (no idempotente): SOLO reintenta UnknownHostException (fallo DNS previo a abrir socket),
@@ -218,9 +228,27 @@ class BackendClient(private val repository: OverlayRepository) {
         }
 
         fun formatNetworkError(error: Throwable): String {
+            if (error is UserFacingNetworkException) {
+                return error.userMessage
+            }
+            val raw = error.message.orEmpty()
+            val low = raw.lowercase()
+            if (low.contains("[yt-dlp:bot_check]") ||
+                low.contains("confirm you're not a bot") ||
+                low.contains("verificación antibot")
+            ) {
+                return "YouTube está solicitando una verificación temporal. " +
+                    "El servidor no pudo obtener el video. " +
+                    "Intenta nuevamente más tarde o utiliza un archivo local."
+            }
+            if (low.contains("[yt-dlp:video_restricted]") ||
+                low.contains("restricciones de acceso")
+            ) {
+                return "Este video tiene restricciones de acceso o no está disponible públicamente en YouTube."
+            }
             return when (error) {
                 is UnknownHostException ->
-                    "No se pudo encontrar el servidor en Internet (${error.message ?: "error DNS"}). " +
+                    "No se pudo encontrar el servidor en Internet. " +
                         "Verifica tu conexión Wi-Fi o datos móviles y que la app tenga permiso de acceso a red."
                 is SocketTimeoutException ->
                     "El servidor tardó demasiado en responder. Si el servidor en la nube estaba en reposo, " +
@@ -229,7 +257,21 @@ class BackendClient(private val repository: OverlayRepository) {
                     "Error de seguridad TLS/HTTPS al conectar con el servidor. Verifica la fecha/hora de tu teléfono y tu red."
                 is ConnectException ->
                     "No se pudo establecer conexión con el servidor. Intenta nuevamente en unos segundos."
-                else -> error.message?.takeIf { it.isNotBlank() } ?: "Error de conexión con el servidor."
+                else -> {
+                    val looksTechnical = raw.isBlank() ||
+                        low.contains("runtimeerror") ||
+                        low.contains("traceback") ||
+                        low.contains("exception") ||
+                        low.contains("file \"") ||
+                        low.contains("/app/") ||
+                        low.contains("c:\\") ||
+                        low.contains("[yt-dlp:")
+                    if (looksTechnical) {
+                        "Ocurrió un error al preparar el audio. Intenta nuevamente más tarde o consulta el registro técnico en Ajustes."
+                    } else {
+                        raw
+                    }
+                }
             }
         }
     }
@@ -307,7 +349,10 @@ class BackendClient(private val repository: OverlayRepository) {
             val base = normalizeAndValidateBaseUrl(baseUrl)
             val body = httpGetText("$base/catalog")
             json.decodeFromString<CatalogResponse>(body).items
-        }.recoverCatching { throw IOException(formatNetworkError(it), it) }
+        }.recoverCatching {
+            val tech = (it as? UserFacingNetworkException)?.technicalDetail ?: (it.message ?: it.toString())
+            throw UserFacingNetworkException(formatNetworkError(it), tech, it)
+        }
     }
 
     suspend fun cancelRemoteJob(baseUrl: String, jobId: String): Result<Boolean> = withContext(Dispatchers.IO) {
@@ -453,7 +498,10 @@ class BackendClient(private val repository: OverlayRepository) {
             val pkg = downloadYouTubePackage(base, videoId).getOrThrow()
             onProgress(100, "¡Listo! Abriendo reproductor...", pkg.manifest.summary.ifBlank { job.liveSummary })
             pkg
-        }.recoverCatching { throw IOException(formatNetworkError(it), it) }
+        }.recoverCatching {
+            val tech = (it as? UserFacingNetworkException)?.technicalDetail ?: (it.message ?: it.toString())
+            throw UserFacingNetworkException(formatNetworkError(it), tech, it)
+        }
     }
 
     suspend fun uploadLocalVideoAndGenerate(
@@ -565,7 +613,10 @@ class BackendClient(private val repository: OverlayRepository) {
             val pkg = downloadYouTubePackage(base, job.videoId).getOrThrow()
             onProgress(100, "¡Listo! Abriendo reproductor...", pkg.manifest.summary.ifBlank { job.liveSummary })
             pkg
-        }.recoverCatching { throw IOException(formatNetworkError(it), it) }
+        }.recoverCatching {
+            val tech = (it as? UserFacingNetworkException)?.technicalDetail ?: (it.message ?: it.toString())
+            throw UserFacingNetworkException(formatNetworkError(it), tech, it)
+        }
     }
 
     private fun httpGetText(urlStr: String, retryOn401: Boolean = true): String {
