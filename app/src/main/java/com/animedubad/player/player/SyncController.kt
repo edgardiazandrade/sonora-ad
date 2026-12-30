@@ -25,7 +25,144 @@ enum class BackgroundAudioMode(val labelEs: String) {
 data class DeviceVoiceOption(
     val name: String,
     val label: String,
+    val localeTag: String = "es",
+    val qualityLabel: String = "Normal",
+    val isNetworkRequired: Boolean = false,
+    val engineLabel: String = "TTS del dispositivo",
 )
+
+data class TtsVoiceCandidate(
+    val name: String,
+    val localeLanguage: String,
+    val localeCountry: String,
+    val quality: Int,
+    val latency: Int,
+    val isNetworkRequired: Boolean,
+)
+
+data class TtsEngineSelection(
+    val packageName: String?,
+    val label: String,
+    val isGoogleEngine: Boolean,
+    val notice: String?,
+)
+
+data class VoiceDefaultPlan(
+    val adVoice: String,
+    val maleVoice: String,
+    val femaleVoice: String,
+    val extraVoice: String,
+)
+
+data class TtsCatalogSnapshot(
+    val engine: TtsEngineSelection,
+    val voices: List<DeviceVoiceOption>,
+    val defaults: VoiceDefaultPlan,
+)
+
+/**
+ * Selector oficial de motor y voces Android TTS basado exclusivamente en
+ * android.speech.tts.TextToSpeech (getEngines, getVoices, setVoice) y
+ * android.speech.tts.Voice (getQuality, getLatency, isNetworkConnectionRequired).
+ * No modifica el motor global del sistema ni la voz de TalkBack.
+ */
+object AndroidTtsVoiceSelector {
+    const val GOOGLE_TTS_PACKAGE = "com.google.android.tts"
+
+    fun selectPreferredEngine(installedEngines: List<Pair<String, String>>): TtsEngineSelection {
+        val google = installedEngines.firstOrNull { it.first.equals(GOOGLE_TTS_PACKAGE, ignoreCase = true) }
+        if (google != null) {
+            return TtsEngineSelection(
+                packageName = google.first,
+                label = google.second.ifBlank { "Servicios de voz de Google" },
+                isGoogleEngine = true,
+                notice = null,
+            )
+        }
+        val fallback = installedEngines.firstOrNull()
+        return if (fallback != null) {
+            TtsEngineSelection(
+                packageName = fallback.first,
+                label = fallback.second.ifBlank { fallback.first },
+                isGoogleEngine = false,
+                notice = "Servicios de voz de Google no está instalado. Se usará ${fallback.second.ifBlank { fallback.first }}. " +
+                    "Puedes instalar 'Servicios de voz de Google' desde Play Store para obtener más voces en español de México.",
+            )
+        } else {
+            TtsEngineSelection(
+                packageName = null,
+                label = "Motor TTS del sistema",
+                isGoogleEngine = false,
+                notice = "No se detectaron motores TTS adicionales; se usará el motor predeterminado del sistema.",
+            )
+        }
+    }
+
+    fun qualityLabel(quality: Int): String = when {
+        quality >= Voice.QUALITY_VERY_HIGH -> "Muy alta"
+        quality >= Voice.QUALITY_HIGH -> "Alta"
+        quality >= Voice.QUALITY_NORMAL -> "Normal"
+        quality >= Voice.QUALITY_LOW -> "Baja"
+        else -> "Muy baja"
+    }
+
+    fun scoreVoice(candidate: TtsVoiceCandidate): Int {
+        if (!candidate.localeLanguage.equals("es", ignoreCase = true)) return Int.MIN_VALUE
+        var score = 0
+        score += when (candidate.localeCountry.uppercase()) {
+            "MX" -> 100
+            "US", "419" -> 80
+            "ES" -> 60
+            else -> 30
+        }
+        score += when {
+            candidate.quality >= Voice.QUALITY_VERY_HIGH -> 50
+            candidate.quality >= Voice.QUALITY_HIGH -> 40
+            candidate.quality >= Voice.QUALITY_NORMAL -> 25
+            candidate.quality >= Voice.QUALITY_LOW -> 10
+            else -> 0
+        }
+        // Preferir voces descargadas (offline) cuando tienen calidad equivalente
+        if (!candidate.isNetworkRequired) {
+            score += 20
+        }
+        score += when {
+            candidate.latency <= Voice.LATENCY_VERY_LOW -> 15
+            candidate.latency <= Voice.LATENCY_LOW -> 12
+            candidate.latency <= Voice.LATENCY_NORMAL -> 8
+            else -> 2
+        }
+        return score
+    }
+
+    fun selectDefaultVoices(candidates: List<TtsVoiceCandidate>): VoiceDefaultPlan {
+        val spanish = candidates.filter { it.localeLanguage.equals("es", ignoreCase = true) }
+        if (spanish.isEmpty()) {
+            return VoiceDefaultPlan("", "", "", "")
+        }
+        val ranked = spanish.sortedWith(
+            compareByDescending<TtsVoiceCandidate> { scoreVoice(it) }
+                .thenBy { it.isNetworkRequired }
+                .thenBy { it.latency }
+                .thenBy { it.name },
+        )
+        // Asignación dinámica sobre voces realmente instaladas (sin inventar nombres fijos)
+        val adVoice = ranked.first().name
+        val maleVoice = ranked.firstOrNull { it.name != adVoice }?.name ?: adVoice
+        val femaleVoice = ranked.firstOrNull { it.name != adVoice && it.name != maleVoice }?.name
+            ?: ranked.firstOrNull { it.name != adVoice }?.name
+            ?: adVoice
+        val used = setOf(adVoice, maleVoice, femaleVoice)
+        val extraVoice = ranked.firstOrNull { it.name !in used }?.name
+            ?: ranked.last().name
+        return VoiceDefaultPlan(
+            adVoice = adVoice,
+            maleVoice = maleVoice,
+            femaleVoice = femaleVoice,
+            extraVoice = extraVoice,
+        )
+    }
+}
 
 /**
  * Cálculo puro y seguro de velocidad TTS (sin lanzar IllegalArgumentException cuando
@@ -128,9 +265,10 @@ class OverlaySyncController(
     private var lastVideoPosMs: Long = 0L
 
     init {
-        deviceTts = TextToSpeech(context.applicationContext) { status ->
+        val preferredEnginePkg = detectPreferredTtsEngine(context.applicationContext).packageName
+        val onInitListener = TextToSpeech.OnInitListener { status ->
             if (status == TextToSpeech.SUCCESS) {
-                val tts = deviceTts ?: return@TextToSpeech
+                val tts = deviceTts ?: return@OnInitListener
                 // Atributos de accesibilidad para coexistencia limpia con TalkBack
                 runCatching {
                     tts.setAudioAttributes(
@@ -143,7 +281,7 @@ class OverlaySyncController(
                 val mx = Locale("es", "MX")
                 val res = tts.setLanguage(mx)
                 if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    tts.setLanguage(Locale("es", "ES"))
+                    tts.setLanguage(Locale("es", "US"))
                 }
                 availableVoicesByName = runCatching {
                     tts.voices
@@ -180,6 +318,11 @@ class OverlaySyncController(
                 })
                 ttsReady = true
             }
+        }
+        deviceTts = if (preferredEnginePkg != null) {
+            TextToSpeech(context.applicationContext, onInitListener, preferredEnginePkg)
+        } else {
+            TextToSpeech(context.applicationContext, onInitListener)
         }
     }
 
@@ -466,58 +609,27 @@ class OverlaySyncController(
     }
 
     /**
-     * Elige automáticamente las mejores voces TTS en español instaladas en el teléfono
-     * (priorizando es-MX / es-US, offline/local y alta calidad) diferenciando Narrador AD,
-     * Masculina, Femenina y Extras.
+     * Selecciona automáticamente las mejores voces TTS en español realmente instaladas
+     * usando AndroidTtsVoiceSelector (es-MX > es-US > es-ES, calidad, offline y latencia).
      */
     private fun selectBestDefaultSpanishVoices(spanishVoices: List<Voice>) {
         if (spanishVoices.isEmpty()) return
-
-        fun scoreBase(v: Voice): Int {
-            var s = 0
-            val country = v.locale.country.uppercase()
-            if (country == "MX") s += 50
-            else if (country == "US" || country == "419") s += 45
-            else if (country == "ES") s += 20
-            if (!v.isNetworkConnectionRequired) s += 30
-            s += (v.quality / 20)
-            return s
+        val candidates = spanishVoices.map { v ->
+            TtsVoiceCandidate(
+                name = v.name,
+                localeLanguage = v.locale.language,
+                localeCountry = v.locale.country,
+                quality = v.quality,
+                latency = v.latency,
+                isNetworkRequired = v.isNetworkConnectionRequired,
+            )
         }
-
-        val ranked = spanishVoices.sortedByDescending { scoreBase(it) }
-        val maleHints = listOf("-esd-", "-esf-", "-eed-", "-eef-", "male", "jorge", "carlos", "diego", "juan", "enrique")
-        val femaleHints = listOf("-sfb-", "-esc-", "-eea-", "-ana-", "-eec-", "female", "paulina", "monica", "lucia", "angelica", "marisol")
-
-        fun matchesAny(v: Voice, hints: List<String>): Boolean {
-            val n = v.name.lowercase()
-            return hints.any { n.contains(it) }
-        }
-
-        val malePool = ranked.filter { matchesAny(it, maleHints) }
-        val femalePool = ranked.filter { matchesAny(it, femaleHints) }
-
-        // 1. Narrador AD: preferir voz masculina clara/grave (es-us-x-esd-local) o la mejor disponible
-        autoAdVoice = malePool.firstOrNull { it.name.lowercase().contains("-esd-") }
-            ?: malePool.firstOrNull()
-            ?: ranked.firstOrNull()
-
-        // 2. Masculina: distinta a la de AD si hay más de una masculina
-        autoMaleVoice = malePool.firstOrNull { it.name != autoAdVoice?.name }
-            ?: malePool.firstOrNull()
-            ?: ranked.firstOrNull { it.name != autoAdVoice?.name }
-            ?: ranked.firstOrNull()
-
-        // 3. Femenina: mejor voz femenina LatAm (es-us-x-sfb-local)
-        autoFemaleVoice = femalePool.firstOrNull { it.name.lowercase().contains("-sfb-") }
-            ?: femalePool.firstOrNull()
-            ?: ranked.firstOrNull { it.name != autoAdVoice?.name && it.name != autoMaleVoice?.name }
-            ?: ranked.firstOrNull()
-
-        // 4. Extras: voz distinta a las anteriores si existe
-        val usedNames = setOfNotNull(autoAdVoice?.name, autoMaleVoice?.name, autoFemaleVoice?.name)
-        autoExtraVoice = ranked.firstOrNull { it.name !in usedNames }
-            ?: femalePool.lastOrNull()
-            ?: autoMaleVoice
+        val plan = AndroidTtsVoiceSelector.selectDefaultVoices(candidates)
+        val byName = spanishVoices.associateBy { it.name }
+        autoAdVoice = byName[plan.adVoice] ?: spanishVoices.first()
+        autoMaleVoice = byName[plan.maleVoice] ?: autoAdVoice
+        autoFemaleVoice = byName[plan.femaleVoice] ?: autoAdVoice
+        autoExtraVoice = byName[plan.extraVoice] ?: autoAdVoice
     }
 
     fun speakSummaryNow(summaryText: String) {
@@ -540,34 +652,103 @@ class OverlaySyncController(
 }
 
 /**
- * Consulta las voces en español instaladas en el motor TTS del teléfono (TalkBack / Google / Vocalizer).
+ * Detecta el motor TTS preferido (Servicios de voz de Google si está instalado)
+ * sin modificar el motor global del sistema ni la configuración de TalkBack.
+ */
+fun detectPreferredTtsEngine(context: Context): TtsEngineSelection {
+    var probe: TextToSpeech? = null
+    return try {
+        probe = TextToSpeech(context.applicationContext) { }
+        val engines = probe.engines.orEmpty().map { it.name to it.label }
+        AndroidTtsVoiceSelector.selectPreferredEngine(engines)
+    } catch (_: Throwable) {
+        AndroidTtsVoiceSelector.selectPreferredEngine(emptyList())
+    } finally {
+        runCatching { probe?.shutdown() }
+    }
+}
+
+/**
+ * Consulta dinámicamente el motor preferido y las voces reales en español instaladas en el teléfono.
+ */
+fun loadInstalledSpanishVoicesCatalog(
+    context: Context,
+    onResult: (TtsCatalogSnapshot) -> Unit,
+) {
+    val engineSelection = detectPreferredTtsEngine(context)
+    var tempTts: TextToSpeech? = null
+    val listener = TextToSpeech.OnInitListener { status ->
+        val snapshot = if (status == TextToSpeech.SUCCESS) {
+            val rawVoices = runCatching {
+                tempTts?.voices
+                    ?.filter { it.locale.language.equals("es", ignoreCase = true) }
+                    .orEmpty()
+            }.getOrDefault(emptyList())
+
+            val candidates = rawVoices.map { v ->
+                TtsVoiceCandidate(
+                    name = v.name,
+                    localeLanguage = v.locale.language,
+                    localeCountry = v.locale.country,
+                    quality = v.quality,
+                    latency = v.latency,
+                    isNetworkRequired = v.isNetworkConnectionRequired,
+                )
+            }
+            val defaults = AndroidTtsVoiceSelector.selectDefaultVoices(candidates)
+            val options = rawVoices
+                .sortedByDescending { v ->
+                    AndroidTtsVoiceSelector.scoreVoice(
+                        TtsVoiceCandidate(
+                            name = v.name,
+                            localeLanguage = v.locale.language,
+                            localeCountry = v.locale.country,
+                            quality = v.quality,
+                            latency = v.latency,
+                            isNetworkRequired = v.isNetworkConnectionRequired,
+                        )
+                    )
+                }
+                .mapIndexed { idx, v ->
+                    val country = v.locale.country.uppercase().ifBlank { "ES" }
+                    val localeTag = "es-$country"
+                    val qLabel = AndroidTtsVoiceSelector.qualityLabel(v.quality)
+                    val netTag = if (v.isNetworkConnectionRequired) "Requiere Internet" else "Sin conexión"
+                    DeviceVoiceOption(
+                        name = v.name,
+                        label = "Voz ${idx + 1} ($localeTag • Calidad $qLabel • $netTag)",
+                        localeTag = localeTag,
+                        qualityLabel = qLabel,
+                        isNetworkRequired = v.isNetworkConnectionRequired,
+                        engineLabel = engineSelection.label,
+                    )
+                }
+            TtsCatalogSnapshot(engine = engineSelection, voices = options, defaults = defaults)
+        } else {
+            TtsCatalogSnapshot(
+                engine = engineSelection,
+                voices = emptyList(),
+                defaults = VoiceDefaultPlan("", "", "", ""),
+            )
+        }
+        Handler(Looper.getMainLooper()).post { onResult(snapshot) }
+        runCatching { tempTts?.shutdown() }
+    }
+    tempTts = if (engineSelection.packageName != null) {
+        TextToSpeech(context.applicationContext, listener, engineSelection.packageName)
+    } else {
+        TextToSpeech(context.applicationContext, listener)
+    }
+}
+
+/**
+ * Consulta las voces en español instaladas en el motor TTS del teléfono (compatible con pantallas existentes).
  */
 fun loadInstalledSpanishVoices(
     context: Context,
     onResult: (List<DeviceVoiceOption>) -> Unit,
 ) {
-    var tempTts: TextToSpeech? = null
-    tempTts = TextToSpeech(context.applicationContext) { status ->
-        val options = if (status == TextToSpeech.SUCCESS) {
-            runCatching {
-                tempTts?.voices
-                    ?.filter { it.locale.language.equals("es", ignoreCase = true) }
-                    ?.sortedBy { it.name }
-                    ?.mapIndexed { idx, v ->
-                        val country = v.locale.country.ifBlank { "ES" }
-                        val shortName = v.name.substringAfterLast("-").take(14)
-                        val offlineTag = if (v.isNetworkConnectionRequired) "red" else "offline"
-                        DeviceVoiceOption(
-                            name = v.name,
-                            label = "Voz ${idx + 1} ($country • $shortName • $offlineTag)",
-                        )
-                    }
-                    .orEmpty()
-            }.getOrDefault(emptyList())
-        } else {
-            emptyList()
-        }
-        Handler(Looper.getMainLooper()).post { onResult(options) }
-        tempTts?.shutdown()
+    loadInstalledSpanishVoicesCatalog(context) { snapshot ->
+        onResult(snapshot.voices)
     }
 }

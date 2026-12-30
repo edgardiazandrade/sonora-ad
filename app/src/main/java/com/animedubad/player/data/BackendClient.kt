@@ -516,18 +516,51 @@ class BackendClient(private val repository: OverlayRepository) {
     ): Result<InstalledOverlayPackage> = withContext(Dispatchers.IO) {
         runCatching {
             val base = normalizeAndValidateBaseUrl(baseUrl)
+            onProgress(6, "Verificando conexión con el servidor...", "")
+            // Despertar instancia en reposo (Render Free) y asegurar credenciales válidas antes de transmitir el video
+            runCatching {
+                val healthReq = Request.Builder().url("$base/health").get().build()
+                httpClient.newCall(healthReq).execute().use { /* wake-up */ }
+            }
+            ensureRegisteredCredentials(base)
+
             onProgress(8, "Enviando video local al servidor para análisis gratuito...", "")
             val encName = URLEncoder.encode(displayName.ifBlank { "video_local.mp4" }, "UTF-8")
             val encMode = URLEncoder.encode(mode, "UTF-8")
             val uploadUrl = "$base/jobs/upload?filename=$encName&mode=$encMode"
 
-            val totalBytes = runCatching {
+            // Consultar tamaño solo para progreso; usar chunked (-1L) si el proveedor SAF no garantiza tamaño exacto
+            // (evita que Content-Length > bytes reales bloquee request.stream() en el servidor al 25%)
+            val afdLength = runCatching {
                 context.contentResolver.openAssetFileDescriptor(videoUri, "r")?.use { it.length } ?: -1L
             }.getOrDefault(-1L)
+            val cursorSize = runCatching {
+                context.contentResolver.query(
+                    videoUri,
+                    arrayOf(android.provider.OpenableColumns.SIZE),
+                    null,
+                    null,
+                    null,
+                )?.use { cur ->
+                    val idx = cur.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                    if (idx >= 0 && cur.moveToFirst() && !cur.isNull(idx)) cur.getLong(idx) else -1L
+                } ?: -1L
+            }.getOrDefault(-1L)
+            val progressEstimateBytes = when {
+                afdLength > 0L -> afdLength
+                cursorSize > 0L -> cursorSize
+                else -> -1L
+            }
+            // Solo declarar Content-Length explícito cuando ambos coinciden exactamente (o uno es desconocido y el otro es local confiable)
+            val exactContentLength = if (afdLength > 0L && (cursorSize <= 0L || afdLength == cursorSize)) {
+                afdLength
+            } else {
+                -1L
+            }
 
             val streamingBody = object : RequestBody() {
                 override fun contentType() = OCTET_MEDIA_TYPE
-                override fun contentLength(): Long = totalBytes
+                override fun contentLength(): Long = exactContentLength
                 override fun writeTo(sink: BufferedSink) {
                     context.contentResolver.openInputStream(videoUri)?.use { input ->
                         val buffer = ByteArray(64 * 1024)
@@ -538,14 +571,16 @@ class BackendClient(private val repository: OverlayRepository) {
                             if (read <= 0) break
                             sink.write(buffer, 0, read)
                             sent += read
-                            if (totalBytes > 0L) {
-                                val pct = (8 + (sent * 17L / totalBytes)).toInt().coerceIn(8, 25)
+                            if (progressEstimateBytes > 0L) {
+                                val pct = (8 + (sent * 16L / progressEstimateBytes)).toInt().coerceIn(8, 24)
                                 if (pct != lastPct) {
                                     lastPct = pct
                                     onProgress(pct, "Subiendo video local al servidor...", "")
                                 }
                             }
                         }
+                        sink.flush()
+                        onProgress(25, "Video enviado. Esperando confirmación del servidor...", "")
                     } ?: error("No se pudo abrir el archivo de video seleccionado.")
                 }
             }
@@ -559,6 +594,10 @@ class BackendClient(private val repository: OverlayRepository) {
                     .build()
                 uploadHttpClient.newCall(req).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
+                    if (resp.code == 401) {
+                        repository.clearAuthCredentials()
+                        error("La sesión del servidor caducó durante la carga. Intenta subir el video nuevamente.")
+                    }
                     if (!resp.isSuccessful) {
                         error("Error del servidor (HTTP ${resp.code}): ${body.take(220)}")
                     }

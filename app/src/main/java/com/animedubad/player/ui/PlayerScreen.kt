@@ -65,6 +65,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,6 +84,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
@@ -125,6 +127,7 @@ fun PlayerScreen(
     onBack: () -> Unit,
     onAttachOverlayFolder: () -> Unit,
     onFetchOrGenerateFromServer: (videoId: String, mode: String) -> Unit,
+    onRelinkLocalVideo: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
@@ -133,6 +136,7 @@ fun PlayerScreen(
 
     var ytPlayerRef by remember { mutableStateOf<YouTubePlayer?>(null) }
     var ytPlayerError by remember { mutableStateOf<String?>(null) }
+    var localPlayerError by remember { mutableStateOf<String?>(null) }
     var manualAudioOnlyMode by remember { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(false) }
     var currentSecond by remember { mutableFloatStateOf(initialPositionSec) }
@@ -186,27 +190,30 @@ fun PlayerScreen(
         }
     }
 
+    val latestLocalPlayer by rememberUpdatedState(localVideoPlayer)
+    val latestYtPlayer by rememberUpdatedState(ytPlayerRef)
+
     val syncController = remember {
         OverlaySyncController(
             context = context,
             onVideoVolumeChange = { volumePercent ->
-                ytPlayerRef?.setVolume(volumePercent)
-                localVideoPlayer?.volume = volumePercent / 100f
+                latestYtPlayer?.setVolume(volumePercent)
+                latestLocalPlayer?.volume = volumePercent / 100f
             },
             onRequestVideoPause = {
                 if (manualAudioOnlyMode) {
                     isPlaying = false
                 } else {
-                    ytPlayerRef?.pause()
-                    localVideoPlayer?.pause()
+                    latestYtPlayer?.pause()
+                    latestLocalPlayer?.pause()
                 }
             },
             onRequestVideoResume = {
                 if (manualAudioOnlyMode) {
                     isPlaying = true
                 } else {
-                    ytPlayerRef?.play()
-                    localVideoPlayer?.play()
+                    latestYtPlayer?.play()
+                    latestLocalPlayer?.play()
                 }
             },
         )
@@ -356,10 +363,18 @@ fun PlayerScreen(
     }
 
     DisposableEffect(localVideoPlayer) {
+        localPlayerError = null
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playingNow: Boolean) {
                 isPlaying = playingNow
                 syncController.onVideoStateChanged(playingNow)
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                isPlaying = false
+                syncController.onVideoStateChanged(false)
+                localPlayerError = "No se pudo abrir el video original. Puede haber sido movido, eliminado o perdió permisos de lectura. " +
+                    "Tus audios y guion siguen guardados; usa 'Volver a vincular video'."
             }
         }
         localVideoPlayer?.addListener(listener)
@@ -490,7 +505,7 @@ fun PlayerScreen(
                         }
                     },
                 )
-            } else if (localVideoPlayer != null) {
+            } else if (localVideoPlayer != null && !manualAudioOnlyMode) {
                 AndroidView(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -499,6 +514,11 @@ fun PlayerScreen(
                         PlayerView(ctx).apply {
                             player = localVideoPlayer
                             useController = false
+                        }
+                    },
+                    update = { view ->
+                        if (view.player !== localVideoPlayer) {
+                            view.player = localVideoPlayer
                         }
                     },
                 )
@@ -527,6 +547,63 @@ fun PlayerScreen(
                                 color = LavenderPrimary,
                                 modifier = Modifier.padding(10.dp),
                             )
+                        }
+                    }
+                }
+
+                if (!localPlayerError.isNullOrBlank()) {
+                    item {
+                        Card(
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(containerColor = SurfaceCardElevated),
+                            border = BorderStroke(1.dp, LavenderPrimary),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .semantics { liveRegion = LiveRegionMode.Polite },
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(
+                                    text = "Video original no disponible",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = LavenderPrimary,
+                                    modifier = Modifier.semantics { heading() },
+                                )
+                                Text(
+                                    text = localPlayerError.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextPrimary,
+                                )
+                                if (onRelinkLocalVideo != null) {
+                                    Button(
+                                        onClick = onRelinkLocalVideo,
+                                        shape = RoundedCornerShape(22.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = LavenderPrimary,
+                                            contentColor = OnLavenderDark,
+                                        ),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text("Volver a vincular video", fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                                if (overlayPackage != null && (overlayPackage.manifest.segments.isNotEmpty() || overlayPackage.manifest.tracks.isNotEmpty())) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            manualAudioOnlyMode = true
+                                            localPlayerError = null
+                                            isPlaying = true
+                                            syncController.onVideoStateChanged(true)
+                                        },
+                                        shape = RoundedCornerShape(22.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text("Reproducir solo audio / guion", color = TextPrimary)
+                                    }
+                                }
+                            }
                         }
                     }
                 }

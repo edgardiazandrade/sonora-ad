@@ -24,23 +24,42 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
 import com.animedubad.player.data.AppUpdateChecker
 import com.animedubad.player.data.AppUpdateInfo
 import com.animedubad.player.data.BackendClient
 import com.animedubad.player.data.CatalogItem
 import com.animedubad.player.data.InstalledOverlayPackage
+import com.animedubad.player.data.LocalVideoAccessStatus
+import com.animedubad.player.data.LocalVideoCheckResult
+import com.animedubad.player.data.LocalVideoIdentityValidator
 import com.animedubad.player.data.OverlayRepository
+import com.animedubad.player.data.RelinkMatchConfidence
+import com.animedubad.player.data.RelinkValidationResult
 import com.animedubad.player.data.UserFacingNetworkException
 import com.animedubad.player.data.YouTubeUrlParser
 import com.animedubad.player.ui.HomeScreen
 import com.animedubad.player.ui.LoadingScreen
+import com.animedubad.player.ui.OnboardingScreen
 import com.animedubad.player.ui.PlayerScreen
 import com.animedubad.player.ui.SearchResultsScreen
 import com.animedubad.player.ui.theme.AudioDubTheme
 import kotlinx.coroutines.launch
 
 private sealed class ScreenState {
+    data object Onboarding : ScreenState()
     data object Home : ScreenState()
     data class Search(val initialQuery: String = "") : ScreenState()
     data class LoadingYouTube(
@@ -124,6 +143,10 @@ class MainActivity : ComponentActivity() {
                 var lastErrorLog by remember { mutableStateOf(repository.getLastErrorLog()) }
                 var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
                 var activeRemoteJobId by remember { mutableStateOf<String?>(null) }
+                var selectedLocalHasPersistablePerm by remember { mutableStateOf(false) }
+                var pendingRecoveryPackage by remember { mutableStateOf<Pair<InstalledOverlayPackage, LocalVideoCheckResult>?>(null) }
+                var pendingRelinkTarget by remember { mutableStateOf<InstalledOverlayPackage?>(null) }
+                var pendingRelinkConfirmation by remember { mutableStateOf<Pair<InstalledOverlayPackage, RelinkValidationResult>?>(null) }
 
                 // Verificar actualizaciones estilo Nuvio (GitHub Releases) al abrir la app
                 LaunchedEffect(Unit) {
@@ -138,10 +161,13 @@ class MainActivity : ComponentActivity() {
                 }
                 var screen by remember {
                     mutableStateOf<ScreenState>(
-                        if (sharedYouTubeId != null) {
-                            ScreenState.LoadingYouTube(youtubeVideoId = sharedYouTubeId, mode = "both")
-                        } else {
-                            ScreenState.Home
+                        when {
+                            sharedYouTubeId != null ->
+                                ScreenState.LoadingYouTube(youtubeVideoId = sharedYouTubeId, mode = "both")
+                            !repository.isOnboardingCompleted() ->
+                                ScreenState.Onboarding
+                            else ->
+                                ScreenState.Home
                         }
                     )
                 }
@@ -199,16 +225,68 @@ class MainActivity : ComponentActivity() {
                     contract = ActivityResultContracts.OpenDocument(),
                 ) { videoUri ->
                     if (videoUri != null) {
-                        runCatching {
+                        val persistOk = runCatching {
                             contentResolver.takePersistableUriPermission(
                                 videoUri,
                                 Intent.FLAG_GRANT_READ_URI_PERMISSION,
                             )
-                        }
+                            true
+                        }.getOrDefault(false)
+                        selectedLocalHasPersistablePerm = persistOk
                         selectedLocalVideoUri = videoUri
                         selectedLocalVideoName = DocumentFile.fromSingleUri(applicationContext, videoUri)?.name
                             ?: "video_local.mp4"
-                        statusMessage = "Video local seleccionado: $selectedLocalVideoName"
+                        statusMessage = if (persistOk) {
+                            "Video local seleccionado: $selectedLocalVideoName"
+                        } else {
+                            "Video local seleccionado: $selectedLocalVideoName. Aviso: este proveedor de archivos no permite conservar el permiso tras reiniciar; si se pierde el acceso, podrás usar 'Volver a vincular video'."
+                        }
+                    }
+                }
+
+                val relinkLocalVideoLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument(),
+                ) { videoUri ->
+                    val targetPkg = pendingRelinkTarget
+                    pendingRelinkTarget = null
+                    if (videoUri != null && targetPkg != null) {
+                        val persistOk = runCatching {
+                            contentResolver.takePersistableUriPermission(
+                                videoUri,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                            )
+                            true
+                        }.getOrDefault(false)
+                        val displayName = DocumentFile.fromSingleUri(applicationContext, videoUri)?.name
+                            ?: targetPkg.manifest.title
+                        val candidate = repository.inspectLocalVideoMetadata(
+                            uri = videoUri,
+                            displayNameFallback = displayName,
+                            hasPersistablePermission = persistOk,
+                        )
+                        val expected = repository.loadLocalVideoLink(targetPkg.directory)
+                        val validation = LocalVideoIdentityValidator.validateRelink(
+                            expected = expected,
+                            expectedManifestDurationSec = targetPkg.manifest.durationSec,
+                            candidate = candidate,
+                        )
+                        if (validation.confidence == RelinkMatchConfidence.EXACT_MATCH) {
+                            repository.saveLocalVideoLink(targetPkg.directory, candidate)
+                            pendingRecoveryPackage = null
+                            statusMessage = if (persistOk) {
+                                "Video original vuelto a vincular correctamente sin reprocesar."
+                            } else {
+                                "Video vuelto a vincular (aviso: el proveedor no concedió permiso persistente)."
+                            }
+                            screen = ScreenState.Player(
+                                localVideoUri = videoUri,
+                                overlayPackage = targetPkg,
+                                preferredMode = targetPkg.manifest.mode,
+                            )
+                        } else {
+                            // Nunca vincular automáticamente si no hay coincidencia exacta; pedir decisión explícita
+                            pendingRelinkConfirmation = targetPkg to validation
+                        }
                     }
                 }
 
@@ -219,6 +297,36 @@ class MainActivity : ComponentActivity() {
                 }
 
                 when (val s = screen) {
+                    ScreenState.Onboarding -> OnboardingScreen(
+                        initialAdVoice = adVoice,
+                        initialMaleVoice = maleVoice,
+                        initialFemaleVoice = femaleVoice,
+                        initialExtraVoice = extraVoice,
+                        initialApiKey = apiKey,
+                        initialDailyTokenLimit = dailyTokenLimit,
+                        onSkip = {
+                            repository.saveOnboardingCompleted(true)
+                            screen = ScreenState.Home
+                        },
+                        onComplete = { newAd, newMale, newFemale, newExtra, newKey, newLimit ->
+                            repository.saveAdVoiceName(newAd)
+                            repository.saveMaleVoiceName(newMale)
+                            repository.saveFemaleVoiceName(newFemale)
+                            repository.saveExtraVoiceName(newExtra)
+                            repository.saveFreeGeminiApiKey(newKey)
+                            repository.saveDailyTokenLimit(newLimit)
+                            repository.saveOnboardingCompleted(true)
+                            adVoice = newAd
+                            maleVoice = newMale
+                            femaleVoice = newFemale
+                            extraVoice = newExtra
+                            apiKey = newKey
+                            dailyTokenLimit = newLimit
+                            statusMessage = "Configuración inicial de Sonora AD guardada."
+                            screen = ScreenState.Home
+                        },
+                    )
+
                     ScreenState.Home -> HomeScreen(
                         packages = packages,
                         selectedLocalVideoUri = selectedLocalVideoUri,
@@ -268,17 +376,56 @@ class MainActivity : ComponentActivity() {
                             screen = ScreenState.Search(initialQuery = query)
                         },
                         onOpenPackage = { pkg ->
-                            val ytId = if (pkg.manifest.sourceType == "youtube") pkg.manifest.videoId else null
-                            screen = ScreenState.Player(
-                                youtubeVideoId = ytId,
-                                overlayPackage = pkg,
-                                preferredMode = pkg.manifest.mode,
-                            )
+                            if (pkg.manifest.sourceType == "youtube") {
+                                screen = ScreenState.Player(
+                                    youtubeVideoId = pkg.manifest.videoId,
+                                    overlayPackage = pkg,
+                                    preferredMode = pkg.manifest.mode,
+                                )
+                            } else {
+                                val check = repository.checkLocalVideoAccess(pkg)
+                                if (check.status == LocalVideoAccessStatus.OK && check.uri != null) {
+                                    screen = ScreenState.Player(
+                                        localVideoUri = check.uri,
+                                        overlayPackage = pkg,
+                                        preferredMode = pkg.manifest.mode,
+                                    )
+                                } else {
+                                    pendingRecoveryPackage = pkg to check
+                                }
+                            }
                         },
                         onDeletePackage = { pkg ->
                             repository.deletePackage(pkg)
                             packages = repository.listInstalledPackages()
-                            statusMessage = "Paquete '${pkg.manifest.title}' eliminado."
+                            statusMessage = "Paquete '${pkg.manifest.title}' eliminado (video original conservado)."
+                        },
+                        onUnlinkLocalVideo = { pkg ->
+                            repository.unlinkLocalVideo(pkg.directory)
+                            statusMessage = "Video desvinculado de '${pkg.manifest.title}'. El guion y los audios siguen guardados."
+                        },
+                        onRelinkLocalVideo = { pkg ->
+                            pendingRelinkTarget = pkg
+                            relinkLocalVideoLauncher.launch(arrayOf("video/*"))
+                        },
+                        canDeleteOriginalVideo = { pkg ->
+                            val saved = repository.loadLocalVideoLink(pkg.directory)
+                            val uri = saved?.let { runCatching { Uri.parse(it.uriString) }.getOrNull() }
+                            uri != null && repository.canDeleteOriginalVideo(uri)
+                        },
+                        onDeleteOriginalVideo = { pkg ->
+                            val saved = repository.loadLocalVideoLink(pkg.directory)
+                            val uri = saved?.let { runCatching { Uri.parse(it.uriString) }.getOrNull() }
+                            val deleted = uri != null && repository.deleteOriginalVideo(uri)
+                            if (deleted) {
+                                repository.unlinkLocalVideo(pkg.directory)
+                                statusMessage = "Video original eliminado. El guion y los audios generados permanecen guardados."
+                            } else {
+                                statusMessage = "Android no permitió eliminar el video original desde esta ubicación."
+                            }
+                        },
+                        onOpenOnboarding = {
+                            screen = ScreenState.Onboarding
                         },
                         onSaveApiSettings = { newServerUrl, newKey, newLimit, newAdV, newMaleV, newFemaleV, newExtraV, newSpeed, newAutoRead ->
                             repository.saveServerUrl(newServerUrl)
@@ -444,6 +591,12 @@ class MainActivity : ComponentActivity() {
                             )
                             activeRemoteJobId = null
                             res.onSuccess { downloaded ->
+                                val linkMeta = repository.inspectLocalVideoMetadata(
+                                    uri = s.localVideoUri,
+                                    displayNameFallback = s.displayName,
+                                    hasPersistablePermission = selectedLocalHasPersistablePerm,
+                                )
+                                repository.saveLocalVideoLink(downloaded.directory, linkMeta)
                                 packages = repository.listInstalledPackages()
                                 loadingPercent = 100
                                 if (downloaded.manifest.summary.isNotBlank()) {
@@ -532,8 +685,126 @@ class MainActivity : ComponentActivity() {
                                 loadingError = null
                                 screen = ScreenState.LoadingYouTube(youtubeVideoId = videoId, mode = mode)
                             },
+                            onRelinkLocalVideo = if (s.overlayPackage?.manifest?.sourceType == "local") {
+                                {
+                                    pendingRelinkTarget = s.overlayPackage
+                                    relinkLocalVideoLauncher.launch(arrayOf("video/*"))
+                                }
+                            } else {
+                                null
+                            },
                         )
                     }
+                }
+
+                // Diálogo accesible de recuperación cuando falta el video local antes de reproducir
+                pendingRecoveryPackage?.let { (pkg, check) ->
+                    val canPlayAudioOnly = pkg.manifest.segments.isNotEmpty() || pkg.manifest.tracks.isNotEmpty()
+                    AlertDialog(
+                        onDismissRequest = { pendingRecoveryPackage = null },
+                        title = {
+                            Text(
+                                text = "Video original no disponible",
+                                modifier = Modifier.semantics { heading() },
+                            )
+                        },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text(text = check.userMessage)
+                                if (canPlayAudioOnly) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            pendingRecoveryPackage = null
+                                            screen = ScreenState.Player(
+                                                localVideoUri = null,
+                                                overlayPackage = pkg,
+                                                preferredMode = pkg.manifest.mode,
+                                            )
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text("Reproducir solo audio / guion")
+                                    }
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    pendingRecoveryPackage = null
+                                    pendingRelinkTarget = pkg
+                                    relinkLocalVideoLauncher.launch(arrayOf("video/*"))
+                                },
+                            ) {
+                                Text("Volver a vincular video")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { pendingRecoveryPackage = null }) {
+                                Text("Cancelar")
+                            }
+                        },
+                    )
+                }
+
+                // Diálogo explícito cuando el archivo elegido para re-vincular no coincide con certeza
+                pendingRelinkConfirmation?.let { (pkg, validation) ->
+                    val isMismatch = validation.confidence == RelinkMatchConfidence.MISMATCH
+                    AlertDialog(
+                        onDismissRequest = { pendingRelinkConfirmation = null },
+                        title = {
+                            Text(
+                                text = if (isMismatch) "El archivo no coincide con el video procesado" else "Confirmar vinculación de video",
+                                modifier = Modifier.semantics { heading() },
+                            )
+                        },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(text = validation.reason)
+                                Text(
+                                    text = if (isMismatch) {
+                                        "Sonora AD no vinculó este archivo automáticamente para evitar desincronización. Selecciona el video original correcto."
+                                    } else {
+                                        "Si confirmas, se vinculará este archivo y se conservarán el guion y los audios sin volver a procesar con Gemini."
+                                    },
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            if (isMismatch) {
+                                Button(
+                                    onClick = {
+                                        pendingRelinkConfirmation = null
+                                        pendingRelinkTarget = pkg
+                                        relinkLocalVideoLauncher.launch(arrayOf("video/*"))
+                                    },
+                                ) {
+                                    Text("Elegir otro video")
+                                }
+                            } else {
+                                Button(
+                                    onClick = {
+                                        pendingRelinkConfirmation = null
+                                        pendingRecoveryPackage = null
+                                        repository.saveLocalVideoLink(pkg.directory, validation.candidate)
+                                        statusMessage = "Video vinculado manualmente sin reprocesar."
+                                        screen = ScreenState.Player(
+                                            localVideoUri = Uri.parse(validation.candidate.uriString),
+                                            overlayPackage = pkg,
+                                            preferredMode = pkg.manifest.mode,
+                                        )
+                                    },
+                                ) {
+                                    Text("Sí, vincular este video")
+                                }
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { pendingRelinkConfirmation = null }) {
+                                Text("Cancelar")
+                            }
+                        },
+                    )
                 }
             }
         }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import hashlib
 import hmac
@@ -847,6 +848,8 @@ async def create_local_upload_job(
     x_daily_token_limit: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Recibe un video local validando identidad, IP rate-limit, extensión, MIME, magic bytes y tamaño."""
+    t_req_start = time.monotonic()
+    req_id = uuid.uuid4().hex[:8]
     if "gemini_api_key" in request.query_params:
         raise HTTPException(
             status_code=400,
@@ -864,8 +867,27 @@ async def create_local_upload_job(
     )
 
     # 1. Validar extensión y MIME antes de recibir el archivo
+    safe_ext = Path(filename).suffix.lower() or ".mp4"
+    safe_stem = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in Path(filename).stem)[:32] or "local_video"
+    safe_name = f"{safe_stem}{safe_ext}"
+    expected_len_raw = (request.headers.get("content-length") or "").strip()
+    expected_bytes = int(expected_len_raw) if expected_len_raw.isdigit() else -1
+    max_upload_bytes = _env_int("SONORA_MAX_UPLOAD_MB", 150, 1, 1024) * 1024 * 1024
+
+    print(
+        f"[UPLOAD req={req_id}] inicio file={safe_name} expected_bytes={expected_bytes} "
+        f"transfer={request.headers.get('transfer-encoding', 'content-length')} mode={mode}"
+    )
+
+    if expected_bytes > max_upload_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"El archivo excede el tamaño máximo permitido ({max_upload_bytes // (1024 * 1024)} MB).",
+        )
+
     meta_ok, meta_err = validate_upload_metadata(filename, request.headers.get("content-type"))
     if not meta_ok:
+        print(f"[UPLOAD req={req_id}] rechazo_metadata detail={meta_err}")
         raise HTTPException(status_code=400, detail=meta_err)
 
     _enforce_queue_limit()
@@ -879,16 +901,14 @@ async def create_local_upload_job(
     except GeminiQuotaLimitError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
 
-    max_upload_bytes = _env_int("SONORA_MAX_UPLOAD_MB", 150, 1, 1024) * 1024 * 1024
     job_id = uuid.uuid4().hex[:12]
-    safe_ext = Path(filename).suffix.lower() or ".mp4"
-    safe_stem = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in Path(filename).stem)[:32] or "local_video"
     video_id = f"local_{safe_stem}_{uuid.uuid4().hex[:12]}"
     upload_dir = JOBS_WORK_ROOT / f"upload_{job_id}"
     upload_dir.mkdir(parents=True, exist_ok=True)
-    local_file = upload_dir / f"{safe_stem}{safe_ext}"
+    local_file = upload_dir / safe_name
 
     written = 0
+    t_recv_start = time.monotonic()
     try:
         with local_file.open("wb") as f:
             async for chunk in request.stream():
@@ -906,19 +926,29 @@ async def create_local_upload_job(
         raise
     except Exception as exc:
         shutil.rmtree(upload_dir, ignore_errors=True)
+        print(
+            f"[UPLOAD req={req_id}] error_recepcion written={written} expected={expected_bytes} "
+            f"err={type(exc).__name__}"
+        )
         raise HTTPException(status_code=400, detail=f"Error al recibir el archivo: {_sanitize_error_text(str(exc))}") from exc
+
+    recv_ms = int((time.monotonic() - t_recv_start) * 1000)
 
     if not local_file.exists() or written < 1000:
         shutil.rmtree(upload_dir, ignore_errors=True)
+        print(f"[UPLOAD req={req_id}] rechazo_tamano written={written} recv_ms={recv_ms}")
         raise HTTPException(status_code=400, detail="El archivo recibido está vacío o es demasiado pequeño.")
 
-    # 2. Validar magic bytes / firma binaria multimedia antes de encolar
-    sig_ok, sig_info = validate_uploaded_file_signature(local_file)
+    # 2. Validar magic bytes / firma binaria multimedia en hilo de trabajo (sin bloquear el event loop)
+    t_val_start = time.monotonic()
+    sig_ok, sig_info = await asyncio.to_thread(validate_uploaded_file_signature, local_file)
+    val_ms = int((time.monotonic() - t_val_start) * 1000)
     if not sig_ok:
         shutil.rmtree(upload_dir, ignore_errors=True)
+        print(f"[UPLOAD req={req_id}] rechazo_firma val_ms={val_ms} detail={sig_info}")
         raise HTTPException(status_code=400, detail=sig_info)
 
-    register_package_owner(video_id, caller_id, source_type="local")
+    await asyncio.to_thread(register_package_owner, video_id, caller_id, "local")
     req = CreateJobRequest(
         url=str(local_file),
         mode=mode,
@@ -943,7 +973,8 @@ async def create_local_upload_job(
         }
         _JOBS[job_id] = job_record
         _UPLOAD_DIRS[job_id] = upload_dir
-        upsert_job_record(job_record)
+        active_queue = sum(1 for j in _JOBS.values() if j.get("status") in ("queued", "processing"))
+    await asyncio.to_thread(upsert_job_record, job_record)
 
     _EXECUTOR.submit(
         _run_overlay_job,
@@ -954,6 +985,12 @@ async def create_local_upload_job(
         upload_dir=upload_dir,
         byok_key=byok_key,
         daily_token_limit=daily_limit,
+    )
+    total_ms = int((time.monotonic() - t_req_start) * 1000)
+    print(
+        f"[UPLOAD req={req_id}] ok job_id={job_id} file={safe_name} expected={expected_bytes} "
+        f"received={written} recv_ms={recv_ms} val_ms={val_ms} sig={sig_info} "
+        f"queue_active={active_queue} total_ms={total_ms}"
     )
     return _public_job_view(job_record)
 

@@ -353,6 +353,47 @@ class SonoraSecurityAndPipelineTests(unittest.TestCase):
             self.assertIn("[yt-dlp:bot_check]", str(ctx.exception))
             self.assertEqual(m_run.call_count, 1)
 
+    # 12. Upload local: archivo pequeño, archivo grande chunked (sin Content-Length) y rechazo anticipado 413
+    def test_12_upload_small_large_known_and_chunked_content_length(self) -> None:
+        hdrs = self._register_client()
+
+        small_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 4096
+        with mock.patch.object(server._EXECUTOR, "submit", return_value=mock.MagicMock()):
+            r_small = self.client.post(
+                "/jobs/upload?filename=clip_small.mp4&mode=ad",
+                headers={**hdrs, "Content-Type": "application/octet-stream"},
+                content=small_mp4,
+            )
+            self.assertEqual(r_small.status_code, 200, r_small.text)
+            self.assertEqual(r_small.json()["status"], "queued")
+
+            def _chunked_mp4():
+                yield b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
+                block = b"\x00" * (256 * 1024)
+                for _ in range(8):
+                    yield block
+
+            r_chunked = self.client.post(
+                "/jobs/upload?filename=clip_chunked.mp4&mode=both",
+                headers={**hdrs, "Content-Type": "application/octet-stream"},
+                content=_chunked_mp4(),
+            )
+            self.assertEqual(r_chunked.status_code, 200, r_chunked.text)
+            self.assertEqual(r_chunked.json()["status"], "queued")
+            self.assertNotEqual(r_small.json()["job_id"], r_chunked.json()["job_id"])
+
+            with mock.patch.dict(os.environ, {"SONORA_MAX_UPLOAD_MB": "1"}):
+                r_big = self.client.post(
+                    "/jobs/upload?filename=too_big.mp4&mode=ad",
+                    headers={
+                        **hdrs,
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": str(5 * 1024 * 1024),
+                    },
+                    content=small_mp4,
+                )
+                self.assertEqual(r_big.status_code, 413)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

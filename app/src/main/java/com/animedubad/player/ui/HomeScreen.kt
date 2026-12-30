@@ -128,6 +128,11 @@ fun HomeScreen(
     onOpenSearch: (query: String) -> Unit,
     onOpenPackage: (InstalledOverlayPackage) -> Unit,
     onDeletePackage: (InstalledOverlayPackage) -> Unit,
+    onUnlinkLocalVideo: (InstalledOverlayPackage) -> Unit = {},
+    onRelinkLocalVideo: (InstalledOverlayPackage) -> Unit = {},
+    canDeleteOriginalVideo: (InstalledOverlayPackage) -> Boolean = { false },
+    onDeleteOriginalVideo: (InstalledOverlayPackage) -> Unit = {},
+    onOpenOnboarding: () -> Unit = {},
     onSaveApiSettings: (
         serverUrl: String,
         apiKey: String,
@@ -146,6 +151,9 @@ fun HomeScreen(
     var searchQuery by remember { mutableStateOf("") }
     var downloadsExpanded by remember { mutableStateOf(packages.isNotEmpty()) }
     var showApiDialog by remember { mutableStateOf(false) }
+    var showSettingsPrompt by remember { mutableStateOf(false) }
+    var packagePendingDeleteMenu by remember { mutableStateOf<InstalledOverlayPackage?>(null) }
+    var packagePendingOriginalDelete by remember { mutableStateOf<InstalledOverlayPackage?>(null) }
 
     Scaffold(
         containerColor = BgDeepNight,
@@ -195,14 +203,14 @@ fun HomeScreen(
                     }
 
                     Surface(
-                        onClick = { showApiDialog = true },
+                        onClick = { showSettingsPrompt = true },
                         shape = RoundedCornerShape(14.dp),
                         color = SurfaceCardElevated,
                         border = BorderStroke(1.dp, BorderSubtle),
                         modifier = Modifier
                             .size(48.dp)
                             .semantics {
-                                contentDescription = "Ajustes de servidor y API gratuita"
+                                contentDescription = "Ajustes y asistente de configuración"
                             },
                     ) {
                         Box(contentAlignment = Alignment.Center) {
@@ -363,6 +371,24 @@ fun HomeScreen(
                         },
                         onImportOverlayFolder = onImportOverlayFolder,
                     )
+                    if (selectedLocalVideoUri != null) {
+                        Spacer(Modifier.height(10.dp))
+                        Card(
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(containerColor = SurfaceCardElevated),
+                            border = BorderStroke(1.dp, LavenderPrimary),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .semantics { liveRegion = LiveRegionMode.Polite },
+                        ) {
+                            Text(
+                                text = "Importante: Sonora AD necesita conservar el video original para reproducirlo junto con la audiodescripción o el doblaje. No elimines ni muevas el archivo después de procesarlo.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextPrimary,
+                                modifier = Modifier.padding(14.dp),
+                            )
+                        }
+                    }
                 }
             }
 
@@ -523,12 +549,37 @@ fun HomeScreen(
                                                         )
                                                     }
                                                     IconButton(
-                                                        onClick = { onDeletePackage(pkg) },
+                                                        onClick = {
+                                                            if (pkg.manifest.sourceType == "local") {
+                                                                packagePendingDeleteMenu = pkg
+                                                            } else {
+                                                                onDeletePackage(pkg)
+                                                            }
+                                                        },
                                                         modifier = Modifier.semantics {
-                                                            contentDescription = "Eliminar ${pkg.manifest.title}"
+                                                            contentDescription = if (pkg.manifest.sourceType == "local") {
+                                                                "Opciones de eliminación o desvinculación para ${pkg.manifest.title}"
+                                                            } else {
+                                                                "Eliminar ${pkg.manifest.title}"
+                                                            }
                                                         },
                                                     ) {
                                                         Icon(Icons.Default.Delete, contentDescription = null, tint = LavenderPrimary)
+                                                    }
+                                                }
+                                                if (pkg.manifest.sourceType == "local") {
+                                                    OutlinedButton(
+                                                        onClick = { onRelinkLocalVideo(pkg) },
+                                                        shape = RoundedCornerShape(22.dp),
+                                                        border = BorderStroke(1.dp, BorderSubtle),
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .height(48.dp)
+                                                            .semantics {
+                                                                contentDescription = "Volver a vincular video original para ${pkg.manifest.title}"
+                                                            },
+                                                    ) {
+                                                        Text("Volver a vincular video", color = TextPrimary)
                                                     }
                                                 }
                                                 Button(
@@ -611,6 +662,160 @@ fun HomeScreen(
 
             item { Spacer(Modifier.height(24.dp)) }
         }
+    }
+
+    packagePendingDeleteMenu?.let { pkg ->
+        val canDeleteOrig = canDeleteOriginalVideo(pkg)
+        AlertDialog(
+            onDismissRequest = { packagePendingDeleteMenu = null },
+            containerColor = SurfaceCard,
+            title = {
+                Text(
+                    text = "Gestionar ${pkg.manifest.title}",
+                    color = TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.semantics { heading() },
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Elige qué deseas hacer. Desvincular o eliminar el video original NO borra automáticamente el guion ni los audios generados.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            packagePendingDeleteMenu = null
+                            onUnlinkLocalVideo(pkg)
+                        },
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Desvincular video (conservar audios y guion)", color = TextPrimary)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            packagePendingDeleteMenu = null
+                            onDeletePackage(pkg)
+                        },
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Eliminar paquete de accesibilidad (conservar video)", color = TextPrimary)
+                    }
+                    if (canDeleteOrig) {
+                        OutlinedButton(
+                            onClick = {
+                                packagePendingDeleteMenu = null
+                                packagePendingOriginalDelete = pkg
+                            },
+                            shape = RoundedCornerShape(18.dp),
+                            border = BorderStroke(1.dp, YouTubeRed),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Eliminar video original del dispositivo", color = YouTubeRed)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { packagePendingDeleteMenu = null }) {
+                    Text("Cancelar", color = LavenderPrimary)
+                }
+            },
+        )
+    }
+
+    packagePendingOriginalDelete?.let { pkg ->
+        AlertDialog(
+            onDismissRequest = { packagePendingOriginalDelete = null },
+            containerColor = SurfaceCard,
+            title = {
+                Text(
+                    text = "¿Eliminar video original?",
+                    color = TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.semantics { heading() },
+                )
+            },
+            text = {
+                Text(
+                    text = "Si eliminas este archivo, Sonora AD ya no podrá reproducirlo junto con su audiodescripción o doblaje.\n\nLos audios y datos generados podrían permanecer guardados, pero no funcionarán como reproducción sincronizada sin el video original.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondary,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        packagePendingOriginalDelete = null
+                        onDeleteOriginalVideo(pkg)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = YouTubeRed, contentColor = TextPrimary),
+                ) {
+                    Text("Eliminar video", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { packagePendingOriginalDelete = null }) {
+                    Text("Cancelar", color = LavenderPrimary)
+                }
+            },
+        )
+    }
+
+    if (showSettingsPrompt) {
+        AlertDialog(
+            onDismissRequest = { showSettingsPrompt = false },
+            containerColor = SurfaceCard,
+            title = {
+                Text(
+                    text = "¿Quieres configurar Sonora AD desde el inicio?",
+                    color = TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.semantics { heading() },
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "El asistente conservará tus preferencias actuales (API, voces, velocidad y límite diario). También puedes abrir los ajustes avanzados.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary,
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            showSettingsPrompt = false
+                            showApiDialog = true
+                        },
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Abrir ajustes avanzados", color = TextPrimary)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showSettingsPrompt = false
+                        onOpenOnboarding()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = LavenderPrimary,
+                        contentColor = OnLavenderDark,
+                    ),
+                ) {
+                    Text("Sí, configurar", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSettingsPrompt = false }) {
+                    Text("Ahora no", color = TextSecondary)
+                }
+            },
+        )
     }
 
     if (showApiDialog) {
