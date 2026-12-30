@@ -810,6 +810,116 @@ class YouTubeAdapterUnitTests(unittest.TestCase):
                 mock_synth.assert_called_once()
                 self.assertIn("[tts:edge]", str(ctx.exception))
 
+    # 32. Metadatos vía YouTube Data API v3 (éxito y video no disponible items=[])
+    def test_32_metadata_youtube_data_api_v3_success_and_unavailable(self) -> None:
+        ok_resp = MagicMock(status_code=200)
+        ok_resp.json.return_value = {
+            "items": [
+                {
+                    "snippet": {"title": "Video Oficial"},
+                    "contentDetails": {"duration": "PT24M47S"},
+                }
+            ]
+        }
+        with patch.dict(os.environ, {"YOUTUBE_API_KEY": "fake_secret_yt_key_123"}), \
+             patch("src.youtube_adapter.requests.get", return_value=ok_resp) as mock_get:
+            info = ya.fetch_youtube_metadata_no_ytdlp("r6sGWTCMz2k", "https://www.youtube.com/watch?v=r6sGWTCMz2k")
+            self.assertEqual(info.duration_sec, 1487.0)
+            self.assertEqual(info.duration_source, "youtube_data_api_v3")
+            self.assertEqual(info.title, "Video Oficial")
+            mock_get.assert_called_once()
+
+        empty_resp = MagicMock(status_code=200)
+        empty_resp.json.return_value = {"items": []}
+        with patch.dict(os.environ, {"YOUTUBE_API_KEY": "fake_secret_yt_key_123"}), \
+             patch("src.youtube_adapter.requests.get", return_value=empty_resp):
+            with self.assertRaises(ya.YouTubeAdapterError) as ctx:
+                ya.fetch_youtube_metadata_no_ytdlp("jcG7KS7sPwl", "https://www.youtube.com/watch?v=jcG7KS7sPwl")
+            self.assertEqual(ctx.exception.category, "video_restricted")
+            self.assertNotIn("fake_secret_yt_key_123", str(ctx.exception))
+
+    # 33. Metadatos Data API v3: clave inválida y cuota agotada (sin exponer clave)
+    def test_33_metadata_youtube_data_api_auth_and_quota_errors(self) -> None:
+        bad_key_resp = MagicMock(status_code=400, text='{"error":{"errors":[{"reason":"keyInvalid"}]}}')
+        with patch.dict(os.environ, {"YOUTUBE_API_KEY": "super_secret_invalid_key"}), \
+             patch("src.youtube_adapter.requests.get", return_value=bad_key_resp):
+            with self.assertRaises(ya.YouTubeAdapterError) as ctx:
+                ya.fetch_youtube_metadata_no_ytdlp("UXqq0ZvbOnk", "https://www.youtube.com/watch?v=UXqq0ZvbOnk")
+            self.assertEqual(ctx.exception.category, "youtube_api_key_invalid")
+            self.assertNotIn("super_secret_invalid_key", str(ctx.exception))
+
+        quota_resp = MagicMock(status_code=403, text='{"error":{"errors":[{"reason":"quotaExceeded"}]}}')
+        oembed_ok = MagicMock(status_code=200)
+        oembed_ok.json.return_value = {"title": "Demo"}
+        watch_empty = MagicMock(status_code=200, url="https://www.youtube.com/watch?v=UXqq0ZvbOnk", text="<html></html>")
+        with patch.dict(os.environ, {"YOUTUBE_API_KEY": "super_secret_quota_key"}), \
+             patch("src.youtube_adapter.requests.get", side_effect=[quota_resp, oembed_ok, watch_empty]):
+            with self.assertRaises(ya.YouTubeAdapterError) as ctx2:
+                ya.fetch_youtube_metadata_no_ytdlp("UXqq0ZvbOnk", "https://www.youtube.com/watch?v=UXqq0ZvbOnk")
+            self.assertEqual(ctx2.exception.category, "youtube_api_quota")
+            self.assertNotIn("super_secret_quota_key", str(ctx2.exception))
+
+    # 34. Respaldo HTML: lengthSeconds numérico, meta itemprop="duration" y approxDurationMs
+    def test_34_metadata_html_fallback_extractors(self) -> None:
+        d1, s1 = ya._extract_duration_from_watch_html('{"videoDetails":{"lengthSeconds":263}}')
+        self.assertEqual((d1, s1), (263.0, "youtube_watch_length_seconds"))
+
+        d2, s2 = ya._extract_duration_from_watch_html('<meta itemprop="duration" content="PT4M23S">')
+        self.assertEqual((d2, s2), (263.0, "youtube_watch_meta_iso8601"))
+
+        d3, s3 = ya._extract_duration_from_watch_html('{"approxDurationMs":"262707"}')
+        self.assertEqual((d3, s3), (263.0, "youtube_watch_approx_duration_ms"))
+
+    # 35. Clasificación de errores: video no disponible, bloqueo datacenter, timeout, HTTP y duration_unknown
+    def test_35_metadata_error_classification_unavailable_blocked_timeout_http_unknown(self) -> None:
+        import requests as req_lib
+
+        with patch.dict(os.environ, {"YOUTUBE_API_KEY": ""}):
+            # a) playabilityStatus=ERROR -> video_restricted
+            oe_400 = MagicMock(status_code=400)
+            pg_err = MagicMock(
+                status_code=200,
+                url="https://www.youtube.com/watch?v=jcG7KS7sPwl",
+                text='{"playabilityStatus":{"status":"ERROR","reason":"Este video no está disponible."}}',
+            )
+            with patch("src.youtube_adapter.requests.get", side_effect=[oe_400, pg_err]):
+                with self.assertRaises(ya.YouTubeAdapterError) as ctx:
+                    ya.fetch_youtube_metadata_no_ytdlp("jcG7KS7sPwl", "https://www.youtube.com/watch?v=jcG7KS7sPwl")
+                self.assertEqual(ctx.exception.category, "video_restricted")
+
+            # b) LOGIN_REQUIRED / consent -> youtube_metadata_blocked
+            oe_200 = MagicMock(status_code=200)
+            oe_200.json.return_value = {"title": "Video Publico"}
+            pg_login = MagicMock(
+                status_code=200,
+                url="https://www.youtube.com/watch?v=UXqq0ZvbOnk",
+                text='{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you are not a bot"}}',
+            )
+            with patch("src.youtube_adapter.requests.get", side_effect=[oe_200, pg_login]):
+                with self.assertRaises(ya.YouTubeAdapterError) as ctx:
+                    ya.fetch_youtube_metadata_no_ytdlp("UXqq0ZvbOnk", "https://www.youtube.com/watch?v=UXqq0ZvbOnk")
+                self.assertEqual(ctx.exception.category, "youtube_metadata_blocked")
+
+            # c) Timeout -> timeout
+            with patch("src.youtube_adapter.requests.get", side_effect=[oe_200, req_lib.Timeout("timed out")]):
+                with self.assertRaises(ya.YouTubeAdapterError) as ctx:
+                    ya.fetch_youtube_metadata_no_ytdlp("UXqq0ZvbOnk", "https://www.youtube.com/watch?v=UXqq0ZvbOnk")
+                self.assertEqual(ctx.exception.category, "timeout")
+
+            # d) HTTP 503 -> http_error
+            pg_503 = MagicMock(status_code=503, url="https://www.youtube.com/watch?v=UXqq0ZvbOnk", text="")
+            with patch("src.youtube_adapter.requests.get", side_effect=[oe_200, pg_503]):
+                with self.assertRaises(ya.YouTubeAdapterError) as ctx:
+                    ya.fetch_youtube_metadata_no_ytdlp("UXqq0ZvbOnk", "https://www.youtube.com/watch?v=UXqq0ZvbOnk")
+                self.assertEqual(ctx.exception.category, "http_error")
+
+            # e) HTML 200 sin metadatos de duración ni bloqueo -> duration_unknown
+            pg_empty = MagicMock(status_code=200, url="https://www.youtube.com/watch?v=UXqq0ZvbOnk", text="<html><body>empty</body></html>")
+            with patch("src.youtube_adapter.requests.get", side_effect=[oe_200, pg_empty]):
+                with self.assertRaises(ya.YouTubeAdapterError) as ctx:
+                    ya.fetch_youtube_metadata_no_ytdlp("UXqq0ZvbOnk", "https://www.youtube.com/watch?v=UXqq0ZvbOnk")
+                self.assertEqual(ctx.exception.category, "duration_unknown")
+
 
 if __name__ == "__main__":
     unittest.main()

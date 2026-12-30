@@ -37,7 +37,15 @@ DEFAULT_MAX_RETRIES = 3
 # Formato estricto MM:SS o MM:SS.s o HH:MM:SS(.s)
 _MMSS_RE = re.compile(r"^\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2}(?:\.\d{1,3})?)\s*$")
 _ISO8601_DUR_RE = re.compile(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$")
-_LENGTH_SECONDS_RE = re.compile(r'"lengthSeconds"\s*:\s*"(\d+)"')
+_LENGTH_SECONDS_RE = re.compile(r'"lengthSeconds"\s*:\s*"?(\d+)"?')
+_META_DURATION_RE = re.compile(r'itemprop="duration"\s+content="(PT[^"]+)"')
+_APPROX_DURATION_MS_RE = re.compile(r'"approxDurationMs"\s*:\s*"?(\d+)"?')
+_PLAYABILITY_STATUS_RE = re.compile(r'"playabilityStatus"\s*:\s*\{[^}]{0,400}?"status"\s*:\s*"([A-Z_]+)"')
+_PLAYABILITY_REASON_RE = re.compile(r'"playabilityStatus"\s*:\s*\{[^}]{0,500}?"reason"\s*:\s*"([^"]+)"')
+_WATCH_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 _VALID_VOICE_PROFILES: frozenset[str] = frozenset(
     {
         "narrator_ad",
@@ -210,6 +218,29 @@ def _parse_iso8601_duration(iso_dur: str) -> float | None:
     return total if total > 0 else None
 
 
+def _extract_duration_from_watch_html(html: str) -> tuple[float | None, str]:
+    """Extrae la duración real (>0 s) desde metadatos estructurados del HTML watch sin inventar valores."""
+    m_len = _LENGTH_SECONDS_RE.search(html)
+    if m_len:
+        parsed_len = float(int(m_len.group(1)))
+        if parsed_len > 0:
+            return parsed_len, "youtube_watch_length_seconds"
+
+    m_meta = _META_DURATION_RE.search(html)
+    if m_meta:
+        parsed_iso = _parse_iso8601_duration(m_meta.group(1))
+        if parsed_iso and parsed_iso > 0:
+            return parsed_iso, "youtube_watch_meta_iso8601"
+
+    m_approx = _APPROX_DURATION_MS_RE.search(html)
+    if m_approx:
+        ms_val = int(m_approx.group(1))
+        if ms_val >= 1000:
+            return float(round(ms_val / 1000.0)), "youtube_watch_approx_duration_ms"
+
+    return None, ""
+
+
 def fetch_youtube_metadata_no_ytdlp(
     video_id: str,
     canonical_url: str,
@@ -217,13 +248,15 @@ def fetch_youtube_metadata_no_ytdlp(
 ) -> YouTubeVideoInfo:
     """
     Obtiene título y duración real del video de YouTube SIN yt-dlp ni descarga de video:
-    1) YouTube Data API v3 (si YOUTUBE_API_KEY está configurada — opcional).
-    2) oEmbed público (título) + página ligera watch (lengthSeconds) como método sin API key.
-    Si no puede determinarse una duración válida (>0), lanza YouTubeAdapterError explícito.
+    1) YouTube Data API v3 (si YOUTUBE_API_KEY está configurada — inmune a bloqueos por IP de datacenter).
+    2) oEmbed público (título y disponibilidad) + extracción estructurada de la página watch
+       (lengthSeconds, <meta itemprop="duration">, approxDurationMs).
+    Clasifica explícitamente disponibilidad, autenticación, cuota, HTTP, timeout y duración desconocida.
     """
     title = f"YouTube_{video_id}"
     duration_sec: float | None = None
     duration_source = ""
+    last_meta_error: tuple[str, str] | None = None
 
     yt_api_key = (os.getenv("YOUTUBE_API_KEY") or "").strip()
     if yt_api_key:
@@ -235,19 +268,56 @@ def fetch_youtube_metadata_no_ytdlp(
             )
             if resp.status_code == 200:
                 items = (resp.json() or {}).get("items") or []
-                if items:
-                    snippet = items[0].get("snippet") or {}
-                    details = items[0].get("contentDetails") or {}
-                    if snippet.get("title"):
-                        title = str(snippet["title"]).strip()
-                    duration_sec = _parse_iso8601_duration(str(details.get("duration") or ""))
-                    if duration_sec:
-                        duration_source = "youtube_data_api_v3"
-        except Exception:
-            pass
+                if not items:
+                    print(f"[YouTubeMeta] Data API v3 devolvió items=[] para {video_id} (no disponible/privado).")
+                    raise YouTubeAdapterError(
+                        "video_restricted",
+                        "El video es privado, fue eliminado o no está disponible públicamente en YouTube.",
+                    )
+                snippet = items[0].get("snippet") or {}
+                details = items[0].get("contentDetails") or {}
+                if snippet.get("title"):
+                    title = str(snippet["title"]).strip()
+                duration_sec = _parse_iso8601_duration(str(details.get("duration") or ""))
+                if duration_sec:
+                    duration_source = "youtube_data_api_v3"
+                    print(f"[YouTubeMeta] Metadatos obtenidos vía youtube_data_api_v3 ({duration_sec:.0f}s).")
+            else:
+                body_low = (resp.text or "").lower()
+                if resp.status_code in (400, 401) and ("keyinvalid" in body_low or "api key not valid" in body_low):
+                    print(f"[YouTubeMeta] YouTube Data API v3 rechazó la clave (HTTP {resp.status_code}).")
+                    raise YouTubeAdapterError(
+                        "youtube_api_key_invalid",
+                        "La clave YOUTUBE_API_KEY configurada en el servidor es inválida.",
+                    )
+                if resp.status_code == 403 and (
+                    "quotaexceeded" in body_low
+                    or "dailylimitexceeded" in body_low
+                    or "ratelimitexceeded" in body_low
+                ):
+                    print("[YouTubeMeta] Cuota de YouTube Data API v3 agotada (HTTP 403); intentando respaldo HTML...")
+                    last_meta_error = (
+                        "youtube_api_quota",
+                        "Se agotó la cuota diaria de YouTube Data API v3 y el respaldo HTML no devolvió duración.",
+                    )
+                else:
+                    print(f"[YouTubeMeta] YouTube Data API v3 devolvió HTTP {resp.status_code}; intentando respaldo HTML...")
+                    last_meta_error = (
+                        "http_error",
+                        f"YouTube Data API v3 respondió HTTP {resp.status_code}.",
+                    )
+        except YouTubeAdapterError:
+            raise
+        except requests.Timeout:
+            print("[YouTubeMeta] Timeout consultando YouTube Data API v3; intentando respaldo HTML...")
+            last_meta_error = ("timeout", "Tiempo de espera agotado al consultar YouTube Data API v3.")
+        except requests.RequestException as exc:
+            print(f"[YouTubeMeta] Error de red en YouTube Data API v3 ({type(exc).__name__}); intentando respaldo HTML...")
+            last_meta_error = ("http_error", f"Error de red al consultar YouTube Data API v3 ({type(exc).__name__}).")
 
+    oembed_unavailable_status: int | None = None
     if duration_sec is None:
-        # Título por oEmbed oficial (sin API key)
+        # Título y señal de disponibilidad por oEmbed oficial (sin API key)
         try:
             oembed = requests.get(
                 "https://www.youtube.com/oembed",
@@ -258,27 +328,87 @@ def fetch_youtube_metadata_no_ytdlp(
                 otitle = (oembed.json() or {}).get("title")
                 if otitle:
                     title = str(otitle).strip()
-        except Exception:
-            pass
+            elif oembed.status_code in (400, 401, 403, 404):
+                oembed_unavailable_status = oembed.status_code
+                print(f"[YouTubeMeta] oEmbed devolvió HTTP {oembed.status_code} para {video_id}.")
+            else:
+                print(f"[YouTubeMeta] oEmbed devolvió HTTP {oembed.status_code} para {video_id}.")
+        except requests.Timeout:
+            print("[YouTubeMeta] Timeout consultando oEmbed de YouTube.")
+        except requests.RequestException as exc:
+            print(f"[YouTubeMeta] Error de red consultando oEmbed ({type(exc).__name__}).")
 
-        # Duración desde metadatos JSON embebidos en la página watch (sin descargar media)
+        # Duración desde metadatos estructurados en la página watch (sin descargar media)
         try:
             page = requests.get(
                 canonical_url,
-                headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "es-MX,es;q=0.9,en;q=0.8"},
+                headers={
+                    "User-Agent": _WATCH_USER_AGENT,
+                    "Accept-Language": "es-MX,es;q=0.9,en;q=0.8",
+                    "Cookie": "SOCS=CAI",
+                },
                 timeout=timeout_sec,
             )
+            final_url = str(getattr(page, "url", "") or "")
             if page.status_code == 200:
-                m_len = _LENGTH_SECONDS_RE.search(page.text)
-                if m_len:
-                    parsed_len = float(int(m_len.group(1)))
-                    if parsed_len > 0:
-                        duration_sec = parsed_len
-                        duration_source = "youtube_watch_metadata"
-        except Exception:
-            pass
+                html = page.text or ""
+                consent_wall = "consent.youtube.com" in final_url or "consent.google.com" in final_url
+                m_status = _PLAYABILITY_STATUS_RE.search(html)
+                play_status = m_status.group(1) if m_status else ""
+                m_reason = _PLAYABILITY_REASON_RE.search(html)
+                play_reason = m_reason.group(1) if m_reason else ""
+
+                if play_status in ("ERROR", "UNPLAYABLE"):
+                    print(f"[YouTubeMeta] playabilityStatus={play_status} para {video_id}: {play_reason}")
+                    raise YouTubeAdapterError(
+                        "video_restricted",
+                        f"El video no está disponible públicamente en YouTube ({play_reason or play_status}).",
+                    )
+
+                duration_sec, duration_source = _extract_duration_from_watch_html(html)
+                if duration_sec is not None:
+                    print(f"[YouTubeMeta] Duración obtenida vía {duration_source} ({duration_sec:.0f}s).")
+                else:
+                    if play_status == "LOGIN_REQUIRED" or "Sign in to confirm" in html or consent_wall:
+                        diag = "consent_wall" if consent_wall else (play_status or "bot_verification")
+                        print(f"[YouTubeMeta] Página watch bloqueada ({diag}) para {video_id}; falta YOUTUBE_API_KEY.")
+                        raise YouTubeAdapterError(
+                            "youtube_metadata_blocked",
+                            "YouTube bloqueó la consulta HTML de metadatos desde la IP del servidor. "
+                            "Configura YOUTUBE_API_KEY en el servidor para consultar la API oficial.",
+                        )
+                    if oembed_unavailable_status is not None:
+                        raise YouTubeAdapterError(
+                            "video_restricted",
+                            f"El video no está disponible públicamente en YouTube (oEmbed HTTP {oembed_unavailable_status}).",
+                        )
+            else:
+                print(f"[YouTubeMeta] Página watch devolvió HTTP {page.status_code} para {video_id}.")
+                if last_meta_error is None:
+                    last_meta_error = (
+                        "http_error",
+                        f"YouTube devolvió HTTP {page.status_code} al consultar los metadatos del video.",
+                    )
+        except YouTubeAdapterError:
+            raise
+        except requests.Timeout:
+            print(f"[YouTubeMeta] Timeout al consultar página watch de YouTube para {video_id}.")
+            if last_meta_error is None:
+                last_meta_error = (
+                    "timeout",
+                    "Tiempo de espera agotado al obtener los metadatos del video de YouTube.",
+                )
+        except requests.RequestException as exc:
+            print(f"[YouTubeMeta] Error de red al consultar página watch ({type(exc).__name__}).")
+            if last_meta_error is None:
+                last_meta_error = (
+                    "http_error",
+                    f"Error de red al obtener los metadatos del video de YouTube ({type(exc).__name__}).",
+                )
 
     if duration_sec is None or duration_sec <= 0:
+        if last_meta_error is not None:
+            raise YouTubeAdapterError(last_meta_error[0], last_meta_error[1])
         raise YouTubeAdapterError(
             "duration_unknown",
             "No se pudo determinar la duración real del video de YouTube de forma segura.",
