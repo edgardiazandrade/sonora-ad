@@ -246,7 +246,7 @@ class OverlayRepository(private val context: Context) {
     }
 
     fun getServerUrl(): String {
-        val defaultCloudUrl = "https://sonora-ad.onrender.com"
+        val defaultCloudUrl = BackendClient.DEFAULT_BACKEND_URL
         val saved = prefs.getString("server_url", null)?.trim().orEmpty()
         if (saved.isBlank() || saved == "http://10.0.2.2:8000") {
             return defaultCloudUrl

@@ -1092,7 +1092,7 @@ private fun FreeApiSettingsDialog(
                     value = serverUrl,
                     onValueChange = { serverUrl = it },
                     label = { Text("URL del servidor") },
-                    placeholder = { Text("http://192.168.1.10:8000") },
+                    placeholder = { Text(com.animedubad.player.data.BackendClient.DEFAULT_BACKEND_URL) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )

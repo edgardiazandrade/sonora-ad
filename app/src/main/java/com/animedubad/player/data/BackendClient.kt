@@ -9,10 +9,26 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.dnsoverhttps.DnsOverHttps
+import okio.BufferedSink
 import java.io.File
-import java.net.HttpURLConnection
+import java.io.IOException
+import java.net.ConnectException
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
+import java.net.UnknownHostException
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 
 @Serializable
 data class CatalogItem(
@@ -66,24 +82,180 @@ data class RegisterClientResponse(
     @SerialName("client_secret") val clientSecret: String,
 )
 
+/**
+ * Política de reintentos controlada:
+ * - Para operaciones idempotentes (GET, /auth/register, descargas): reintenta errores transitorios de red.
+ * - Para POST /jobs (no idempotente): SOLO reintenta UnknownHostException (fallo DNS previo a abrir socket),
+ *   garantizando que nunca se duplique un trabajo si hay incertidumbre de si el servidor recibió la solicitud.
+ */
+internal object SafeRetryPolicy {
+    const val MAX_TRANSIENT_RETRIES = 2
+    val BACKOFF_MS = longArrayOf(1000L, 2000L)
+
+    fun shouldRetry(error: Throwable, isIdempotent: Boolean): Boolean {
+        if (error is UnknownHostException) return true
+        if (!isIdempotent) return false
+        return error is ConnectException || error is SocketTimeoutException
+    }
+
+    fun <T> execute(isIdempotent: Boolean, block: () -> T): T {
+        var lastError: Throwable? = null
+        for (attempt in 0..MAX_TRANSIENT_RETRIES) {
+            try {
+                return block()
+            } catch (t: Throwable) {
+                lastError = t
+                val canRetry = attempt < MAX_TRANSIENT_RETRIES && shouldRetry(t, isIdempotent)
+                if (!canRetry) throw t
+                runCatching { Thread.sleep(BACKOFF_MS[attempt.coerceAtMost(BACKOFF_MS.lastIndex)]) }
+            }
+        }
+        throw lastError ?: IOException("Error de red inesperado.")
+    }
+}
+
+/**
+ * Resolvedor DNS resiliente:
+ * 1) Intenta primero el DNS del sistema (priorizando IPv4).
+ * 2) Si el DNS del sistema falla con UnknownHostException en un dominio público, intenta
+ *    resolución vía DNS-over-HTTPS (Cloudflare 1.1.1.1 y Google 8.8.8.8), filtrando direcciones
+ *    privadas/locales para impedir redirecciones a destinos no autorizados.
+ */
+internal class ResilientDns(
+    private val primary: Dns = Dns.SYSTEM,
+    private val fallbacks: List<Dns> = defaultDohFallbacks(),
+) : Dns {
+
+    override fun lookup(hostname: String): List<InetAddress> {
+        val cleanHost = hostname.trim().lowercase()
+        val isLocal = isLocalDebugHost(cleanHost)
+
+        val primaryResult = runCatching { primary.lookup(cleanHost) }.getOrNull()
+        if (!primaryResult.isNullOrEmpty()) {
+            return sortIpv4First(primaryResult)
+        }
+
+        if (isLocal) {
+            throw UnknownHostException("No se pudo resolver el host local: $cleanHost")
+        }
+
+        for (fallback in fallbacks) {
+            val resolved = runCatching { fallback.lookup(cleanHost) }.getOrNull().orEmpty()
+                .filterNot { isPrivateOrDisallowedAddress(it) }
+            if (resolved.isNotEmpty()) {
+                return sortIpv4First(resolved)
+            }
+        }
+
+        throw UnknownHostException("Unable to resolve host \"$cleanHost\": No address associated with hostname")
+    }
+
+    companion object {
+        fun isLocalDebugHost(host: String): Boolean {
+            val h = host.trim().lowercase()
+            return h == "localhost" || h == "127.0.0.1" || h == "10.0.2.2"
+        }
+
+        fun isPrivateOrDisallowedAddress(addr: InetAddress): Boolean {
+            return addr.isAnyLocalAddress ||
+                addr.isLoopbackAddress ||
+                addr.isLinkLocalAddress ||
+                addr.isSiteLocalAddress ||
+                addr.isMulticastAddress
+        }
+
+        private fun sortIpv4First(list: List<InetAddress>): List<InetAddress> {
+            return list.sortedBy { if (it is Inet4Address) 0 else 1 }
+        }
+
+        private fun defaultDohFallbacks(): List<Dns> {
+            val bootstrapClient = OkHttpClient.Builder()
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(8, TimeUnit.SECONDS)
+                .build()
+
+            val cloudflareDoh = DnsOverHttps.Builder()
+                .client(bootstrapClient)
+                .url("https://1.1.1.1/dns-query".toHttpUrl())
+                .bootstrapDnsHosts(
+                    InetAddress.getByName("1.1.1.1"),
+                    InetAddress.getByName("1.0.0.1"),
+                )
+                .includeIPv6(false)
+                .build()
+
+            val googleDoh = DnsOverHttps.Builder()
+                .client(bootstrapClient)
+                .url("https://dns.google/dns-query".toHttpUrl())
+                .bootstrapDnsHosts(
+                    InetAddress.getByName("8.8.8.8"),
+                    InetAddress.getByName("8.8.4.4"),
+                )
+                .includeIPv6(false)
+                .build()
+
+            return listOf(cloudflareDoh, googleDoh)
+        }
+    }
+}
+
 class BackendClient(private val repository: OverlayRepository) {
+    companion object {
+        const val DEFAULT_BACKEND_URL = "https://sonora-ad.onrender.com"
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val OCTET_MEDIA_TYPE = "application/octet-stream".toMediaType()
+
+        fun normalizeAndValidateBaseUrl(baseUrl: String): String {
+            val clean = baseUrl.trim().trimEnd('/')
+            require(clean.isNotBlank()) { "La URL del servidor está vacía." }
+            val parsed = URL(clean)
+            val protocol = parsed.protocol.lowercase()
+            val host = parsed.host.lowercase()
+            if (protocol != "https" && !ResilientDns.isLocalDebugHost(host)) {
+                error("Por seguridad, el servidor debe usar HTTPS (solo se permite HTTP en localhost/10.0.2.2).")
+            }
+            return clean
+        }
+
+        fun formatNetworkError(error: Throwable): String {
+            return when (error) {
+                is UnknownHostException ->
+                    "No se pudo encontrar el servidor en Internet (${error.message ?: "error DNS"}). " +
+                        "Verifica tu conexión Wi-Fi o datos móviles y que la app tenga permiso de acceso a red."
+                is SocketTimeoutException ->
+                    "El servidor tardó demasiado en responder. Si el servidor en la nube estaba en reposo, " +
+                        "intenta de nuevo en unos segundos."
+                is SSLException ->
+                    "Error de seguridad TLS/HTTPS al conectar con el servidor. Verifica la fecha/hora de tu teléfono y tu red."
+                is ConnectException ->
+                    "No se pudo establecer conexión con el servidor. Intenta nuevamente en unos segundos."
+                else -> error.message?.takeIf { it.isNotBlank() } ?: "Error de conexión con el servidor."
+            }
+        }
+    }
+
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
         encodeDefaults = true
     }
 
-    private fun normalizeAndValidateBaseUrl(baseUrl: String): String {
-        val clean = baseUrl.trim().trimEnd('/')
-        require(clean.isNotBlank()) { "La URL del servidor está vacía." }
-        val parsed = URL(clean)
-        val protocol = parsed.protocol.lowercase()
-        val host = parsed.host.lowercase()
-        val isLocalDebugHost = host == "localhost" || host == "127.0.0.1" || host == "10.0.2.2"
-        if (protocol != "https" && !isLocalDebugHost) {
-            error("Por seguridad, el servidor debe usar HTTPS (solo se permite HTTP en localhost/10.0.2.2).")
-        }
-        return clean
+    // Cliente OkHttp con validación TLS estricta por defecto, DNS resiliente y sin reintentos ocultos en POST
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .dns(ResilientDns())
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(75, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
+
+    private val uploadHttpClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .readTimeout(300, TimeUnit.SECONDS)
+            .writeTimeout(300, TimeUnit.SECONDS)
+            .build()
     }
 
     private fun ensureRegisteredCredentials(base: String, forceRefresh: Boolean = false): Pair<String, String> {
@@ -92,48 +264,42 @@ class BackendClient(private val repository: OverlayRepository) {
         } else {
             repository.clearAuthCredentials()
         }
-        val conn = (URL("$base/auth/register").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = 30_000
-            readTimeout = 60_000
-            setRequestProperty("Content-Type", "application/json; charset=utf-8")
-        }
-        val text = try {
-            conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
-            if (code !in 200..299) {
-                error("No se pudo registrar esta instalación (HTTP $code): ${body.take(180)}")
+        val text = SafeRetryPolicy.execute(isIdempotent = true) {
+            val req = Request.Builder()
+                .url("$base/auth/register")
+                .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    error("No se pudo registrar esta instalación (HTTP ${resp.code}): ${body.take(180)}")
+                }
+                body
             }
-            body
-        } finally {
-            conn.disconnect()
         }
         val reg = json.decodeFromString<RegisterClientResponse>(text)
         repository.saveAuthCredentials(reg.clientId, reg.clientSecret)
         return reg.clientId to reg.clientSecret
     }
 
-    private fun attachAuthHeaders(
-        conn: HttpURLConnection,
+    private fun Request.Builder.withAuthHeaders(
         base: String,
         optionalFreeApiKey: String? = null,
         dailyTokenLimit: Long? = null,
         forceRefreshAuth: Boolean = false,
-    ) {
+    ): Request.Builder {
         val (clientId, clientSecret) = ensureRegisteredCredentials(base, forceRefresh = forceRefreshAuth)
-        conn.setRequestProperty("X-Client-Id", clientId)
-        conn.setRequestProperty("Authorization", "Bearer $clientSecret")
+        header("X-Client-Id", clientId)
+        header("Authorization", "Bearer $clientSecret")
         val cleanKey = optionalFreeApiKey?.trim().orEmpty()
         if (cleanKey.isNotEmpty()) {
-            conn.setRequestProperty("X-Gemini-Api-Key", cleanKey)
+            header("X-Gemini-Api-Key", cleanKey)
         }
         val limit = dailyTokenLimit ?: repository.getDailyTokenLimit()
         if (limit > 0L) {
-            conn.setRequestProperty("X-Daily-Token-Limit", limit.toString())
+            header("X-Daily-Token-Limit", limit.toString())
         }
+        return this
     }
 
     suspend fun fetchCatalog(baseUrl: String): Result<List<CatalogItem>> = withContext(Dispatchers.IO) {
@@ -141,14 +307,14 @@ class BackendClient(private val repository: OverlayRepository) {
             val base = normalizeAndValidateBaseUrl(baseUrl)
             val body = httpGetText("$base/catalog")
             json.decodeFromString<CatalogResponse>(body).items
-        }
+        }.recoverCatching { throw IOException(formatNetworkError(it), it) }
     }
 
     suspend fun cancelRemoteJob(baseUrl: String, jobId: String): Result<Boolean> = withContext(Dispatchers.IO) {
         runCatching {
             if (jobId.isBlank() || jobId.startsWith("cached-")) return@runCatching true
             val base = normalizeAndValidateBaseUrl(baseUrl)
-            httpPostJson("$base/jobs/$jobId/cancel", "{}")
+            httpPostJson("$base/jobs/$jobId/cancel", "{}", isIdempotent = true)
             true
         }
     }
@@ -166,13 +332,25 @@ class BackendClient(private val repository: OverlayRepository) {
             val manifest = json.decodeFromString<OverlayManifest>(manifestText)
             val targetDir = repository.preparePackageDir(manifest.videoId)
 
-            File(targetDir, "manifest.json").writeText(manifestText, Charsets.UTF_8)
+            val manifestTmp = File(targetDir, "manifest.json.part")
+            manifestTmp.writeText(manifestText, Charsets.UTF_8)
+            val manifestFinal = File(targetDir, "manifest.json")
+            if (!manifestTmp.renameTo(manifestFinal)) {
+                manifestFinal.writeText(manifestText, Charsets.UTF_8)
+                manifestTmp.delete()
+            }
 
             var downloaded = 0
             for ((trackKey, relUrl) in lookup.trackUrls) {
-                val filename = manifest.tracks[trackKey]?.file ?: continue
+                val trackInfo = manifest.tracks[trackKey] ?: continue
+                val filename = trackInfo.file
                 val outFile = File(targetDir, filename)
-                httpDownloadToFile("$base$relUrl", outFile)
+                val expectedSize = trackInfo.sizeBytes
+                if (outFile.exists() && outFile.length() > 0L && (expectedSize <= 0L || outFile.length() == expectedSize)) {
+                    downloaded++
+                    continue
+                }
+                httpDownloadToFile("$base$relUrl", outFile, expectedSizeBytes = expectedSize)
                 if (outFile.exists() && outFile.length() > 0L) {
                     downloaded++
                 }
@@ -221,10 +399,12 @@ class BackendClient(private val repository: OverlayRepository) {
                 general = true,
                 dailyTokenLimit = repository.getDailyTokenLimit(),
             )
+            // isIdempotent = false: solo reintenta UnknownHostException (antes de abrir socket), evitando duplicados
             val jobRespText = httpPostJson(
                 urlStr = "$base/jobs",
                 jsonBody = json.encodeToString(payload),
                 optionalFreeApiKey = optionalFreeApiKey,
+                isIdempotent = false,
             )
             var job = json.decodeFromString<JobStatusResponse>(jobRespText)
             onJobCreated(job.jobId)
@@ -273,7 +453,7 @@ class BackendClient(private val repository: OverlayRepository) {
             val pkg = downloadYouTubePackage(base, videoId).getOrThrow()
             onProgress(100, "¡Listo! Abriendo reproductor...", pkg.manifest.summary.ifBlank { job.liveSummary })
             pkg
-        }
+        }.recoverCatching { throw IOException(formatNetworkError(it), it) }
     }
 
     suspend fun uploadLocalVideoAndGenerate(
@@ -291,38 +471,24 @@ class BackendClient(private val repository: OverlayRepository) {
             onProgress(8, "Enviando video local al servidor para análisis gratuito...", "")
             val encName = URLEncoder.encode(displayName.ifBlank { "video_local.mp4" }, "UTF-8")
             val encMode = URLEncoder.encode(mode, "UTF-8")
-            // Nunca transmitir gemini_api_key en la URL: va exclusivamente en el encabezado X-Gemini-Api-Key
             val uploadUrl = "$base/jobs/upload?filename=$encName&mode=$encMode"
 
             val totalBytes = runCatching {
                 context.contentResolver.openAssetFileDescriptor(videoUri, "r")?.use { it.length } ?: -1L
             }.getOrDefault(-1L)
 
-            val conn = (URL(uploadUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                doOutput = true
-                if (totalBytes > 0L) {
-                    setFixedLengthStreamingMode(totalBytes)
-                } else {
-                    setChunkedStreamingMode(64 * 1024)
-                }
-                connectTimeout = 30_000
-                readTimeout = 300_000
-                setRequestProperty("Content-Type", "application/octet-stream")
-                setRequestProperty("Connection", "close")
-                attachAuthHeaders(this, base = base, optionalFreeApiKey = optionalFreeApiKey)
-            }
-
-            val respText = try {
-                context.contentResolver.openInputStream(videoUri)?.use { input ->
-                    conn.outputStream.use { output ->
+            val streamingBody = object : RequestBody() {
+                override fun contentType() = OCTET_MEDIA_TYPE
+                override fun contentLength(): Long = totalBytes
+                override fun writeTo(sink: BufferedSink) {
+                    context.contentResolver.openInputStream(videoUri)?.use { input ->
                         val buffer = ByteArray(64 * 1024)
                         var sent = 0L
                         var lastPct = 8
                         while (true) {
                             val read = input.read(buffer)
                             if (read <= 0) break
-                            output.write(buffer, 0, read)
+                            sink.write(buffer, 0, read)
                             sent += read
                             if (totalBytes > 0L) {
                                 val pct = (8 + (sent * 17L / totalBytes)).toInt().coerceIn(8, 25)
@@ -332,19 +498,24 @@ class BackendClient(private val repository: OverlayRepository) {
                                 }
                             }
                         }
-                        output.flush()
-                    }
-                } ?: error("No se pudo abrir el archivo de video seleccionado.")
-
-                val code = conn.responseCode
-                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                val text = stream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
-                if (code !in 200..299) {
-                    error("Error del servidor (HTTP $code): ${text.take(220)}")
+                    } ?: error("No se pudo abrir el archivo de video seleccionado.")
                 }
-                text
-            } finally {
-                conn.disconnect()
+            }
+
+            // isIdempotent = false: evita subidas duplicadas si ya comenzó a transmitirse
+            val respText = SafeRetryPolicy.execute(isIdempotent = false) {
+                val req = Request.Builder()
+                    .url(uploadUrl)
+                    .withAuthHeaders(base = base, optionalFreeApiKey = optionalFreeApiKey)
+                    .post(streamingBody)
+                    .build()
+                uploadHttpClient.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        error("Error del servidor (HTTP ${resp.code}): ${body.take(220)}")
+                    }
+                    body
+                }
             }
 
             var job = json.decodeFromString<JobStatusResponse>(respText)
@@ -394,32 +565,28 @@ class BackendClient(private val repository: OverlayRepository) {
             val pkg = downloadYouTubePackage(base, job.videoId).getOrThrow()
             onProgress(100, "¡Listo! Abriendo reproductor...", pkg.manifest.summary.ifBlank { job.liveSummary })
             pkg
-        }
+        }.recoverCatching { throw IOException(formatNetworkError(it), it) }
     }
 
     private fun httpGetText(urlStr: String, retryOn401: Boolean = true): String {
         val parsed = URL(urlStr)
         val base = "${parsed.protocol}://${parsed.authority}"
-        val conn = (parsed.openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 30_000
-            readTimeout = 75_000
-            attachAuthHeaders(this, base = base, forceRefreshAuth = !retryOn401)
-        }
-        return try {
-            val code = conn.responseCode
-            if (code == 401 && retryOn401) {
-                conn.disconnect()
-                return httpGetText(urlStr, retryOn401 = false)
+        return SafeRetryPolicy.execute(isIdempotent = true) {
+            val req = Request.Builder()
+                .url(urlStr)
+                .withAuthHeaders(base = base, forceRefreshAuth = !retryOn401)
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 401 && retryOn401) {
+                    return@execute httpGetText(urlStr, retryOn401 = false)
+                }
+                val text = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    error("Error del servidor (HTTP ${resp.code}): ${text.take(220)}")
+                }
+                text
             }
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
-            if (code !in 200..299) {
-                error("Error del servidor (HTTP $code): ${text.take(220)}")
-            }
-            text
-        } finally {
-            conn.disconnect()
         }
     }
 
@@ -427,65 +594,85 @@ class BackendClient(private val repository: OverlayRepository) {
         urlStr: String,
         jsonBody: String,
         optionalFreeApiKey: String? = null,
+        isIdempotent: Boolean = false,
         retryOn401: Boolean = true,
     ): String {
         val parsed = URL(urlStr)
         val base = "${parsed.protocol}://${parsed.authority}"
-        val conn = (parsed.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = 30_000
-            readTimeout = 75_000
-            setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            attachAuthHeaders(
-                this,
-                base = base,
-                optionalFreeApiKey = optionalFreeApiKey,
-                forceRefreshAuth = !retryOn401,
-            )
-        }
-        return try {
-            conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
-            val code = conn.responseCode
-            if (code == 401 && retryOn401) {
-                conn.disconnect()
-                return httpPostJson(urlStr, jsonBody, optionalFreeApiKey, retryOn401 = false)
+        return SafeRetryPolicy.execute(isIdempotent = isIdempotent) {
+            val req = Request.Builder()
+                .url(urlStr)
+                .withAuthHeaders(
+                    base = base,
+                    optionalFreeApiKey = optionalFreeApiKey,
+                    forceRefreshAuth = !retryOn401,
+                )
+                .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 401 && retryOn401) {
+                    return@execute httpPostJson(
+                        urlStr = urlStr,
+                        jsonBody = jsonBody,
+                        optionalFreeApiKey = optionalFreeApiKey,
+                        isIdempotent = isIdempotent,
+                        retryOn401 = false,
+                    )
+                }
+                val text = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    error("Error del servidor (HTTP ${resp.code}): ${text.take(220)}")
+                }
+                text
             }
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
-            if (code !in 200..299) {
-                error("Error del servidor (HTTP $code): ${text.take(220)}")
-            }
-            text
-        } finally {
-            conn.disconnect()
         }
     }
 
-    private fun httpDownloadToFile(urlStr: String, outFile: File, retryOn401: Boolean = true) {
+    private fun httpDownloadToFile(
+        urlStr: String,
+        outFile: File,
+        expectedSizeBytes: Long = 0L,
+        retryOn401: Boolean = true,
+    ) {
         val parsed = URL(urlStr)
         val base = "${parsed.protocol}://${parsed.authority}"
-        val conn = (parsed.openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 30_000
-            readTimeout = 60_000
-            attachAuthHeaders(this, base = base, forceRefreshAuth = !retryOn401)
-        }
-        try {
-            val code = conn.responseCode
-            if (code == 401 && retryOn401) {
-                conn.disconnect()
-                httpDownloadToFile(urlStr, outFile, retryOn401 = false)
-                return
+        val partFile = File(outFile.parentFile, "${outFile.name}.part")
+        SafeRetryPolicy.execute(isIdempotent = true) {
+            val req = Request.Builder()
+                .url(urlStr)
+                .withAuthHeaders(base = base, forceRefreshAuth = !retryOn401)
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 401 && retryOn401) {
+                    httpDownloadToFile(urlStr, outFile, expectedSizeBytes, retryOn401 = false)
+                    return@execute
+                }
+                if (!resp.isSuccessful) {
+                    error("No se pudo descargar archivo (HTTP ${resp.code}).")
+                }
+                val body = resp.body ?: error("Respuesta vacía al descargar archivo.")
+                try {
+                    body.byteStream().use { input ->
+                        partFile.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    val actualSize = partFile.length()
+                    if (actualSize <= 0L) {
+                        error("El archivo descargado está vacío.")
+                    }
+                    if (expectedSizeBytes > 0L && actualSize != expectedSizeBytes) {
+                        error("Descarga incompleta ($actualSize de $expectedSizeBytes bytes).")
+                    }
+                    if (outFile.exists()) outFile.delete()
+                    if (!partFile.renameTo(outFile)) {
+                        partFile.copyTo(outFile, overwrite = true)
+                        partFile.delete()
+                    }
+                } catch (t: Throwable) {
+                    partFile.delete()
+                    throw t
+                }
             }
-            if (code !in 200..299) {
-                error("No se pudo descargar archivo (HTTP $code).")
-            }
-            conn.inputStream.use { input ->
-                outFile.outputStream().use { output -> input.copyTo(output) }
-            }
-        } finally {
-            conn.disconnect()
         }
     }
 }
