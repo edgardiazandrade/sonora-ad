@@ -498,8 +498,8 @@ fun OnboardingScreen(
                                         .padding(14.dp)
                                         .clearAndSetSemantics {
                                             role = Role.Button
-                                            contentDescription = "$catTitle. Voz actual: $selectedVoiceFriendly. " +
-                                                if (isExpanded) "Desplegado, tocar para contraer" else "Contraído, tocar para desplegar voces"
+                                            stateDescription = if (isExpanded) "Desplegado" else "Contraído"
+                                            contentDescription = "$catTitle. Voz actual: $selectedVoiceFriendly"
                                         },
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween,

@@ -47,8 +47,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.animedubad.player.data.ActivityStatusFormatter
 import com.animedubad.player.data.CatalogItem
+import com.animedubad.player.data.ExistingContentDetector
+import com.animedubad.player.data.ExistingCoverage
 import com.animedubad.player.data.InstalledOverlayPackage
+import com.animedubad.player.data.LibraryItemStatus
+import com.animedubad.player.data.LibraryPresentationFormatter
 import com.animedubad.player.ui.theme.BgDeepNight
 import com.animedubad.player.ui.theme.BorderSubtle
 import com.animedubad.player.ui.theme.LavenderPrimary
@@ -195,18 +200,29 @@ fun SearchResultsScreen(
 
             if (!statusMessage.isNullOrBlank()) {
                 item {
-                    Text(
-                        text = statusMessage,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextSecondary,
-                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = ActivityStatusFormatter.HEADER_LABEL,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = LavenderPrimary,
+                        )
+                        Text(
+                            text = statusMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary,
+                        )
+                    }
                 }
             }
 
             item {
                 Text(
-                    text = "${combinedResults.size} resultado(s) encontrados",
+                    text = ActivityStatusFormatter.formatSearchCount(combinedResults.size),
                     style = MaterialTheme.typography.labelLarge,
                     color = TextSecondary,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
@@ -232,9 +248,24 @@ fun SearchResultsScreen(
                 }
             } else {
                 items(combinedResults, key = { "${it.isDownloaded}_${it.videoId}" }) { item ->
-                    val sizeKb = (item.sizeBytes / 1024L).coerceAtLeast(1L)
-                    val originTag = if (item.sourceType == "youtube") "YouTube (URL)" else "Local"
-                    val stateTag = if (item.isDownloaded) "Descargado" else "Comunidad gratis"
+                    val cov = item.localPackage?.let { ExistingContentDetector.coverageOf(it.manifest) }
+                        ?: when (item.catalogItem?.mode?.lowercase()) {
+                            "ad" -> ExistingCoverage.AD_ONLY
+                            "dub" -> ExistingCoverage.DUB_ONLY
+                            else -> ExistingCoverage.AD_AND_DUB
+                        }
+                    val metaLine = LibraryPresentationFormatter.metadataLine(
+                        mediaType = item.localPackage?.manifest?.mediaType ?: item.catalogItem?.resolvedMediaType,
+                        sourceType = item.sourceType,
+                        season = item.localPackage?.manifest?.season ?: item.catalogItem?.season,
+                        episode = item.localPackage?.manifest?.episode ?: item.catalogItem?.episode,
+                        language = item.localPackage?.manifest?.language ?: item.catalogItem?.language,
+                        edition = item.localPackage?.manifest?.edition ?: item.catalogItem?.edition,
+                    )
+                    val availLine = LibraryPresentationFormatter.availabilitySummary(
+                        status = if (item.isDownloaded) LibraryItemStatus.DOWNLOADED else LibraryItemStatus.AVAILABLE_IN_LIBRARY,
+                        coverage = cov,
+                    )
                     Card(
                         shape = RoundedCornerShape(20.dp),
                         colors = CardDefaults.cardColors(containerColor = SurfaceCard),
@@ -253,9 +284,14 @@ fun SearchResultsScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "$stateTag • $originTag • $sizeKb KB",
+                                text = metaLine,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary,
+                            )
+                            Text(
+                                text = availLine,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = LavenderPrimary,
                             )
                             if (item.summary.isNotBlank()) {
                                 Text(
@@ -275,14 +311,7 @@ fun SearchResultsScreen(
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(48.dp)
-                                    .semantics {
-                                        contentDescription = if (item.isDownloaded) {
-                                            "Abrir ${item.title} en el reproductor"
-                                        } else {
-                                            "Descargar y abrir ${item.title} en el reproductor"
-                                        }
-                                    },
+                                    .height(48.dp),
                             ) {
                                 Icon(
                                     imageVector = if (item.isDownloaded) Icons.Default.PlayArrow else Icons.Default.CloudDownload,
@@ -290,7 +319,7 @@ fun SearchResultsScreen(
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = if (item.isDownloaded) "Abrir en reproductor" else "Descargar y reproducir",
+                                    text = if (item.isDownloaded) "Abrir en reproductor" else "Descargar guion",
                                     fontWeight = FontWeight.SemiBold,
                                 )
                             }

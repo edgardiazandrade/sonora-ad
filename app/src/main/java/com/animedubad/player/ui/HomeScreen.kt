@@ -86,12 +86,14 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.animedubad.player.R
+import com.animedubad.player.data.ActivityStatusFormatter
 import com.animedubad.player.data.AppUpdateInfo
 import com.animedubad.player.data.CatalogItem
 import com.animedubad.player.data.ExistingContentDetector
 import com.animedubad.player.data.ExistingCoverage
 import com.animedubad.player.data.InstalledOverlayPackage
 import com.animedubad.player.data.LibraryItemStatus
+import com.animedubad.player.data.LibraryPresentationFormatter
 import com.animedubad.player.data.YouTubeUrlParser
 import com.animedubad.player.player.DeviceVoiceOption
 import com.animedubad.player.player.loadInstalledSpanishVoices
@@ -131,46 +133,31 @@ private data class LibraryEntryUi(
     val localPackage: InstalledOverlayPackage?,
     val catalogItem: CatalogItem?,
 ) {
-    fun mediaTypeLabelEs(): String = when (mediaType.lowercase()) {
-        "movie" -> "Película"
-        "series" -> "Serie"
-        "local" -> "Local"
-        else -> "YouTube"
-    }
-
-    fun coverageLabelEs(): String {
+    fun coverage(): ExistingCoverage {
         val pkg = localPackage
         if (pkg != null) {
-            return when (ExistingContentDetector.coverageOf(pkg.manifest)) {
-                ExistingCoverage.AD_AND_DUB -> "Audiodescripción + Doblaje"
-                ExistingCoverage.AD_ONLY -> "Solo Audiodescripción"
-                ExistingCoverage.DUB_ONLY -> "Solo Doblaje"
-                ExistingCoverage.NONE -> "Sin pistas"
-            }
+            return ExistingContentDetector.coverageOf(pkg.manifest)
         }
         return when (mode.lowercase()) {
-            "ad" -> "Solo Audiodescripción"
-            "dub" -> "Solo Doblaje"
-            else -> "Audiodescripción + Doblaje"
+            "ad" -> ExistingCoverage.AD_ONLY
+            "dub" -> ExistingCoverage.DUB_ONLY
+            else -> ExistingCoverage.AD_AND_DUB
         }
     }
 
-    fun metadataLine(): String {
-        val parts = mutableListOf(mediaTypeLabelEs())
-        if (season != null && episode != null) {
-            parts.add("T${season} • E${episode}")
-        } else if (season != null) {
-            parts.add("Temp. $season")
-        }
-        if (year != null && year > 1900) parts.add("$year")
-        if (!edition.isNullOrBlank()) parts.add(edition)
-        if (language.isNotBlank()) parts.add(language)
-        if (durationSec > 0.0) {
-            val mins = (durationSec / 60.0).toInt().coerceAtLeast(1)
-            parts.add("$mins min")
-        }
-        return parts.joinToString(" • ")
-    }
+    fun metadataLine(): String = LibraryPresentationFormatter.metadataLine(
+        mediaType = mediaType,
+        sourceType = sourceType,
+        season = season,
+        episode = episode,
+        language = language,
+        edition = edition,
+    )
+
+    fun availabilityLine(isDownloading: Boolean = false): String = LibraryPresentationFormatter.availabilitySummary(
+        status = if (isDownloading) LibraryItemStatus.PENDING_DOWNLOAD else status,
+        coverage = coverage(),
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -435,20 +422,39 @@ fun HomeScreen(
 
             if (!statusMessage.isNullOrBlank()) {
                 item {
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = SurfaceCardElevated,
-                        border = BorderStroke(1.dp, BorderSubtle),
+                    // Indicador informativo no interactivo ("Actividad reciente") — sin rol Button ni acción de clic
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .semantics { liveRegion = LiveRegionMode.Polite },
+                            .padding(vertical = 2.dp)
+                            .semantics(mergeDescendants = true) {
+                                liveRegion = LiveRegionMode.Polite
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = statusMessage,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = TextPrimary,
-                            modifier = Modifier.padding(14.dp),
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(38.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(LavenderPrimary),
                         )
+                        Spacer(Modifier.width(10.dp))
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = ActivityStatusFormatter.HEADER_LABEL,
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = LavenderPrimary,
+                            )
+                            Text(
+                                text = statusMessage,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = TextPrimary,
+                            )
+                        }
                     }
                 }
             }
@@ -483,6 +489,7 @@ fun HomeScreen(
                         )
                         SegmentedTabButton(
                             label = "Búsqueda/descargas",
+                            accessibleLabel = "Búsqueda y descargas",
                             icon = Icons.Default.Search,
                             isSelected = selectedTab == 2,
                             onClick = { selectedTab = 2 },
@@ -697,18 +704,13 @@ fun HomeScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
                         text = entry.metadataLine(),
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary,
                     )
                     Text(
-                        text = "Estado: ${if (isDownloading) LibraryItemStatus.PENDING_DOWNLOAD.labelEs else entry.status.labelEs}",
+                        text = entry.availabilityLine(isDownloading = isDownloading),
                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
                         color = LavenderPrimary,
-                    )
-                    Text(
-                        text = "Disponibilidad: ${entry.coverageLabelEs()}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = TextPrimary,
                     )
                     val summary = localPkg?.manifest?.summary.orEmpty().trim()
                     if (summary.isNotBlank()) {
@@ -723,7 +725,7 @@ fun HomeScreen(
                     }
                     if (localPkg == null && entry.catalogItem != null) {
                         Text(
-                            text = "Descarga ligera: solo descarga el guion en texto para reproducirlo con las voces TTS de tu teléfono (sin gastar cuota de Gemini).",
+                            text = "Guion disponible para escuchar con las voces de tu teléfono.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary,
                         )
@@ -982,21 +984,36 @@ private fun LibraryEntryCard(
     onOpenDetail: () -> Unit,
     onManageDelete: (InstalledOverlayPackage) -> Unit,
 ) {
-    Surface(
-        onClick = onOpenDetail,
+    val metaLine = entry.metadataLine()
+    val availLine = entry.availabilityLine()
+    val cardA11yLabel = LibraryPresentationFormatter.cardAccessibilityLabel(
+        title = entry.title,
+        metadataLine = metaLine,
+        availabilityLine = availLine,
+    )
+    Card(
         shape = RoundedCornerShape(18.dp),
-        color = SurfaceCard,
+        colors = CardDefaults.cardColors(containerColor = SurfaceCard),
         border = BorderStroke(1.dp, BorderSubtle),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
+                .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable(
+                        onClickLabel = "Ver detalles",
+                        onClick = onOpenDetail,
+                    )
+                    .clearAndSetSemantics {
+                        role = Role.Button
+                        contentDescription = cardA11yLabel
+                    },
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
@@ -1007,12 +1024,12 @@ private fun LibraryEntryCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = entry.metadataLine(),
+                    text = metaLine,
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                 )
                 Text(
-                    text = "${entry.status.labelEs} • ${entry.coverageLabelEs()}",
+                    text = availLine,
                     style = MaterialTheme.typography.labelSmall,
                     color = LavenderPrimary,
                 )
@@ -1022,7 +1039,7 @@ private fun LibraryEntryCard(
                     onClick = { onManageDelete(entry.localPackage) },
                     modifier = Modifier.clearAndSetSemantics {
                         role = Role.Button
-                        contentDescription = "Gestionar o eliminar ${entry.title}"
+                        contentDescription = "Gestionar ${entry.title}"
                     },
                 ) {
                     Icon(Icons.Default.Delete, contentDescription = null, tint = LavenderPrimary)
@@ -1039,6 +1056,7 @@ private fun SegmentedTabButton(
     isSelected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    accessibleLabel: String = label,
 ) {
     Surface(
         onClick = onClick,
@@ -1049,7 +1067,7 @@ private fun SegmentedTabButton(
             .clearAndSetSemantics {
                 role = Role.Tab
                 selected = isSelected
-                contentDescription = label
+                contentDescription = accessibleLabel
             },
     ) {
         Row(
@@ -1145,7 +1163,7 @@ private fun UrlTabCard(
                 onClick = { onProcessMode("ad") },
             )
             ActionPillButton(
-                title = "Procesar AD + Doblaje",
+                title = "Procesar AD y doblaje",
                 subtitle = "Audiodescripción y diálogos en español",
                 icon = Icons.Default.Headphones,
                 onClick = { onProcessMode("both") },
@@ -1221,7 +1239,7 @@ private fun LocalTabCard(
                 onClick = { onProcessLocalMode("ad") },
             )
             ActionPillButton(
-                title = "Procesar AD + Doblaje",
+                title = "Procesar AD y doblaje",
                 subtitle = "Audiodescripción con doblaje para video local",
                 icon = Icons.Default.Headphones,
                 onClick = { onProcessLocalMode("both") },
@@ -1241,7 +1259,7 @@ private fun LocalTabCard(
                 ) {
                     Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Importar JSON", maxLines = 1)
+                    Text("Importar guion", maxLines = 1)
                 }
                 OutlinedButton(
                     onClick = onPlayDirect,

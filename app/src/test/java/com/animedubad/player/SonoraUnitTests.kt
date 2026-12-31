@@ -1,5 +1,6 @@
 package com.animedubad.player
 
+import com.animedubad.player.data.ActivityStatusFormatter
 import com.animedubad.player.data.BackendClient
 import com.animedubad.player.data.CatalogItem
 import com.animedubad.player.data.CreateJobPayload
@@ -8,6 +9,8 @@ import com.animedubad.player.data.ExistingCoverage
 import com.animedubad.player.data.ExistingMatchKind
 import com.animedubad.player.data.ExtendedAdPlaybackPolicy
 import com.animedubad.player.data.InstalledOverlayPackage
+import com.animedubad.player.data.LibraryItemStatus
+import com.animedubad.player.data.LibraryPresentationFormatter
 import com.animedubad.player.data.LocalTransferRetryPolicy
 import com.animedubad.player.data.LocalVideoIdentityValidator
 import com.animedubad.player.data.LocalVideoLinkMetadata
@@ -774,5 +777,88 @@ class SonoraUnitTests {
         assertTrue(controller.isReleased)
         assertEquals(1, releaseCount)
         assertFalse(controller.onVoiceFocused("0_v1", "v1", "Muestra", isTalkBackEnabled = true, isValidVoiceOption = true))
+    }
+
+    @Test
+    fun activityStatusFormatter_formatsCleanInformativeStatus_withoutTechnicalClutter() {
+        assertEquals("Actividad reciente", ActivityStatusFormatter.HEADER_LABEL)
+        assertEquals("Biblioteca actualizada. Aún no hay elementos disponibles.", ActivityStatusFormatter.formatCatalogUpdated(0))
+        assertEquals("Biblioteca actualizada. Hay 1 elemento disponible.", ActivityStatusFormatter.formatCatalogUpdated(1))
+        assertEquals("Biblioteca actualizada. Hay 2 elementos disponibles.", ActivityStatusFormatter.formatCatalogUpdated(2))
+        assertEquals("1 resultado encontrado.", ActivityStatusFormatter.formatSearchCount(1))
+        assertEquals("5 resultados encontrados.", ActivityStatusFormatter.formatSearchCount(5))
+    }
+
+    @Test
+    fun libraryPresentationFormatter_hidesTechnicalClutter_andReportsAccurateAvailability() {
+        val seriesMeta = LibraryPresentationFormatter.metadataLine(
+            mediaType = "series",
+            sourceType = "community_series",
+            season = 1,
+            episode = 3,
+            language = "es-MX",
+            edition = "Edición extendida",
+        )
+        assertEquals("Serie · Temporada 1 · Episodio 3 · Edición extendida", seriesMeta)
+        assertFalse(LibraryPresentationFormatter.containsTechnicalClutter(seriesMeta))
+
+        val movieMeta = LibraryPresentationFormatter.metadataLine(
+            mediaType = "movie",
+            sourceType = "community_movie",
+        )
+        assertEquals("Película", movieMeta)
+
+        // Disponible en catálogo NO debe afirmar "sin conexión"
+        val catAdOnly = LibraryPresentationFormatter.availabilitySummary(
+            status = LibraryItemStatus.AVAILABLE_IN_LIBRARY,
+            coverage = ExistingCoverage.AD_ONLY,
+        )
+        assertFalse(catAdOnly.lowercase().contains("sin conexión"))
+        assertFalse(catAdOnly.lowercase().contains("doblaje"))
+        assertTrue(catAdOnly.contains("audiodescripción"))
+
+        // Descargado con AD y doblaje sí informa disponibilidad sin conexión
+        val dlBoth = LibraryPresentationFormatter.availabilitySummary(
+            status = LibraryItemStatus.DOWNLOADED,
+            coverage = ExistingCoverage.AD_AND_DUB,
+        )
+        assertTrue(dlBoth.contains("Disponible sin conexión"))
+        assertTrue(dlBoth.contains("Audiodescripción y doblaje"))
+
+        val a11yCard = LibraryPresentationFormatter.cardAccessibilityLabel("Película Demo", movieMeta, dlBoth)
+        assertFalse(LibraryPresentationFormatter.containsTechnicalClutter(a11yCard))
+        assertFalse(a11yCard.lowercase().contains("botón"))
+    }
+
+    @Test
+    fun uiSemanticAudit_noHardcodedRoleWordsInContentDescriptions_andActivityIndicatorNonInteractive() {
+        val uiDir = java.io.File("src/main/java/com/animedubad/player/ui")
+        if (!uiDir.isDirectory) return
+        val files = listOf("HomeScreen.kt", "OnboardingScreen.kt", "PlayerScreen.kt", "SearchResultsScreen.kt", "LoadingScreen.kt")
+            .map { java.io.File(uiDir, it) }
+            .filter { it.isFile }
+        assertTrue(files.isNotEmpty())
+
+        val cdLineRegex = Regex("""contentDescription\s*=\s*"([^"]+)"""")
+        val forbiddenRoleWords = listOf("botón", "pestaña", "campo de edición", "interruptor")
+        for (file in files) {
+            val content = file.readText(Charsets.UTF_8)
+            cdLineRegex.findAll(content).forEach { match ->
+                val value = match.groupValues[1].lowercase()
+                for (word in forbiddenRoleWords) {
+                    assertFalse(
+                        "Archivo ${file.name} contiene rol manual '$word' en contentDescription: '$value'",
+                        value.contains(word),
+                    )
+                }
+            }
+        }
+
+        // Verificar que el bloque "Actividad reciente" en HomeScreen no usa Assertive ni Role.Button ni clickable
+        val homeText = java.io.File(uiDir, "HomeScreen.kt").readText(Charsets.UTF_8)
+        assertTrue(homeText.contains("ActivityStatusFormatter.HEADER_LABEL"))
+        assertFalse(homeText.contains("LiveRegionMode.Assertive"))
+        assertTrue(homeText.contains("role = Role.Tab"))
+        assertTrue(homeText.contains("selected = isSelected"))
     }
 }

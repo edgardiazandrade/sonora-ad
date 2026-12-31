@@ -400,3 +400,120 @@ object ExtendedAdPlaybackPolicy {
         return FilterResult(playableSegments = kept, omittedAdCount = omitted)
     }
 }
+
+/**
+ * Formateador claro y accesible para el aviso informativo "Actividad reciente".
+ * Evita tecnicismos, paréntesis "(s)" y anuncios redundantes.
+ */
+object ActivityStatusFormatter {
+    const val HEADER_LABEL = "Actividad reciente"
+
+    fun formatCatalogUpdated(count: Int): String = when {
+        count <= 0 -> "Biblioteca actualizada. Aún no hay elementos disponibles."
+        count == 1 -> "Biblioteca actualizada. Hay 1 elemento disponible."
+        else -> "Biblioteca actualizada. Hay $count elementos disponibles."
+    }
+
+    fun formatSearchCount(count: Int): String = when {
+        count <= 0 -> "No se encontraron resultados."
+        count == 1 -> "1 resultado encontrado."
+        else -> "$count resultados encontrados."
+    }
+}
+
+/**
+ * Formateador de presentación accesible para tarjetas y detalles de biblioteca.
+ * - Oculta peso en KB/MB/GB, videoId, packageId, SHA-256, manifest.json y schema_version
+ *   de la vista habitual (conservándolos intactos en modelos y almacenamiento).
+ * - Prioriza título, tipo de contenido, disponibilidad real y temporada/episodio/edición.
+ */
+object LibraryPresentationFormatter {
+
+    fun mediaTypeLabel(mediaType: String?, sourceType: String): String {
+        return when (mediaType?.lowercase()?.trim()) {
+            "movie" -> "Película"
+            "series" -> "Serie"
+            else -> when (sourceType.lowercase().trim()) {
+                "community_movie" -> "Película"
+                "community_series" -> "Serie"
+                else -> "Video"
+            }
+        }
+    }
+
+    fun metadataLine(
+        mediaType: String?,
+        sourceType: String,
+        season: Int? = null,
+        episode: Int? = null,
+        language: String? = null,
+        edition: String? = null,
+    ): String {
+        val parts = mutableListOf(mediaTypeLabel(mediaType, sourceType))
+        if (season != null && episode != null) {
+            parts.add("Temporada $season · Episodio $episode")
+        } else if (season != null) {
+            parts.add("Temporada $season")
+        }
+        val cleanEdition = edition?.trim().orEmpty()
+        if (cleanEdition.isNotEmpty()) {
+            parts.add(cleanEdition)
+        }
+        val cleanLang = language?.trim().orEmpty()
+        if (cleanLang.isNotEmpty() && !cleanLang.equals("es-MX", ignoreCase = true)) {
+            parts.add(cleanLang)
+        }
+        return parts.joinToString(" · ")
+    }
+
+    fun availabilitySummary(
+        status: LibraryItemStatus,
+        coverage: ExistingCoverage,
+    ): String {
+        val covText = when (coverage) {
+            ExistingCoverage.AD_AND_DUB -> "Audiodescripción y doblaje disponibles"
+            ExistingCoverage.AD_ONLY -> "Audiodescripción disponible"
+            ExistingCoverage.DUB_ONLY -> "Doblaje disponible"
+            ExistingCoverage.NONE -> "Guion disponible para escuchar"
+        }
+        return when (status) {
+            LibraryItemStatus.DOWNLOADED -> "Disponible sin conexión · $covText."
+            LibraryItemStatus.AVAILABLE_IN_LIBRARY -> when (coverage) {
+                ExistingCoverage.AD_AND_DUB -> "Guion de audiodescripción y doblaje disponible."
+                ExistingCoverage.AD_ONLY -> "Guion de audiodescripción disponible."
+                ExistingCoverage.DUB_ONLY -> "Guion de doblaje disponible."
+                ExistingCoverage.NONE -> "Guion disponible para escuchar."
+            }
+            LibraryItemStatus.PENDING_DOWNLOAD -> "Descargando guion..."
+            LibraryItemStatus.UNAVAILABLE -> "No disponible actualmente."
+        }
+    }
+
+    fun cardAccessibilityLabel(
+        title: String,
+        metadataLine: String,
+        availabilityLine: String,
+    ): String {
+        return listOf(title.trim(), metadataLine.trim(), availabilityLine.trim())
+            .filter { it.isNotEmpty() }
+            .joinToString(". ")
+    }
+
+    /** Verifica en pruebas que la presentación habitual no exponga tecnicismos innecesarios. */
+    fun containsTechnicalClutter(text: String): Boolean {
+        val low = text.lowercase()
+        val forbiddenTokens = listOf(
+            " kb",
+            " mb",
+            " gb",
+            "sha-256",
+            "sha256",
+            "manifest.json",
+            "schema_version",
+            "package_id",
+            "package_meta",
+            "1920x1080",
+        )
+        return forbiddenTokens.any { low.contains(it) }
+    }
+}

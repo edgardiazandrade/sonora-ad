@@ -87,6 +87,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -940,7 +941,7 @@ fun PlayerScreen(
                                 ) {
                                     Icon(Icons.Default.FolderOpen, contentDescription = null)
                                     Spacer(Modifier.width(8.dp))
-                                    Text("Cargar carpeta local (manifest.json)")
+                                    Text("Cargar guion local")
                                 }
                             }
                         }
@@ -1250,8 +1251,8 @@ private fun CollapsibleSectionCard(
                     .padding(14.dp)
                     .clearAndSetSemantics {
                         role = Role.Button
-                        contentDescription = "$title. $subtitle. " +
-                            if (expanded) "Expandido, tocar para contraer" else "Contraído, tocar para expandir"
+                        stateDescription = if (expanded) "Expandido" else "Contraído"
+                        contentDescription = "$title. $subtitle"
                     },
                 verticalAlignment = Alignment.CenterVertically,
             ) {

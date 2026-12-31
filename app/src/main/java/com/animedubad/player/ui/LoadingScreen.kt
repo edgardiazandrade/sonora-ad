@@ -45,6 +45,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
@@ -260,9 +261,9 @@ fun LoadingScreen(
             Text(
                 text = "$clampedPct%",
                 style = MaterialTheme.typography.displayMedium,
-                modifier = Modifier.semantics {
+                modifier = Modifier.clearAndSetSemantics {
                     liveRegion = LiveRegionMode.Polite
-                    contentDescription = "Avance $announcedPct por ciento. $etaText"
+                    contentDescription = "Avance $announcedPct por ciento"
                 },
             )
 

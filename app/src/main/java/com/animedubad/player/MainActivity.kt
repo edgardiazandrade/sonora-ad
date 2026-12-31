@@ -37,6 +37,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
+import com.animedubad.player.data.ActivityStatusFormatter
 import com.animedubad.player.data.AppUpdateChecker
 import com.animedubad.player.data.AppUpdateInfo
 import com.animedubad.player.data.BackendClient
@@ -217,11 +218,7 @@ class MainActivity : ComponentActivity() {
                                 catalogOffset = reqOffset + items.size
                             }
                             hasMoreCatalog = items.size >= catalogPageSize
-                            statusMessage = if (catalogItems.isEmpty()) {
-                                "Conectado al servidor (sin pistas comunitarias aún)."
-                            } else {
-                                "Biblioteca actualizada: ${catalogItems.size} elemento(s) disponibles."
-                            }
+                            statusMessage = ActivityStatusFormatter.formatCatalogUpdated(catalogItems.size)
                         }.onFailure { err ->
                             statusMessage = "No se pudo consultar la biblioteca: ${BackendClient.formatNetworkError(err)}"
                         }
