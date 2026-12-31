@@ -88,6 +88,47 @@ def sync_json_state_to_r2(state_key: str, payload: dict[str, Any]) -> bool:
 
 def load_json_state_from_r2(state_key: str) -> dict[str, Any] | None:
     """Recupera estado JSON desde Cloudflare R2 si el disco local se reinició."""
+    return get_r2_json(f"state/{state_key}.json")
+
+
+def is_r2_configured() -> bool:
+    """Indica si las credenciales R2 están presentes en el entorno (sin exponer valores)."""
+    return _get_r2_client() is not None
+
+
+def put_r2_json(key: str, payload: dict[str, Any]) -> bool:
+    """Escribe un objeto JSON en R2 de forma segura y registra errores sin exponer credenciales."""
+    import json
+
+    cfg = _get_r2_client()
+    if cfg is None:
+        return False
+    client, bucket = cfg
+    try:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        client.put_object(
+            Bucket=bucket,
+            Key=key,
+            Body=body,
+            ContentType="application/json",
+        )
+        return True
+    except Exception as exc:
+        print(f"[R2] Error al escribir {key} ({type(exc).__name__}).")
+        return False
+
+
+class R2CorruptJsonError(ValueError):
+    """Indica que el objeto JSON existente en R2 está corrupto o malformado (no es un error de red)."""
+
+
+def get_r2_json(key: str) -> dict[str, Any] | None:
+    """
+    Lee un objeto JSON desde R2:
+    - Devuelve None si el objeto no existe (NoSuchKey / 404).
+    - Lanza R2CorruptJsonError si el contenido existe pero el JSON está corrupto.
+    - Lanza RuntimeError ante errores temporales de red o servicio.
+    """
     import json
 
     cfg = _get_r2_client()
@@ -95,9 +136,64 @@ def load_json_state_from_r2(state_key: str) -> dict[str, Any] | None:
         return None
     client, bucket = cfg
     try:
-        obj = client.get_object(Bucket=bucket, Key=f"state/{state_key}.json")
+        obj = client.get_object(Bucket=bucket, Key=key)
         raw = obj["Body"].read().decode("utf-8", errors="replace")
+    except Exception as exc:
+        err_code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", "")) if hasattr(exc, "response") else ""
+        if err_code in ("NoSuchKey", "404", "NotFound") or "NoSuchKey" in str(exc):
+            return None
+        print(f"[R2] Error temporal al leer {key} ({type(exc).__name__}).")
+        raise RuntimeError(f"Error temporal de lectura en R2 ({type(exc).__name__})") from exc
+
+    try:
         data = json.loads(raw)
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
+    except json.JSONDecodeError as exc:
+        print(f"[R2] JSON corrupto detectado en {key}.")
+        raise R2CorruptJsonError(f"JSON corrupto en {key}") from exc
+
+    if not isinstance(data, dict):
+        print(f"[R2] Estructura JSON inválida en {key} (se esperaba objeto).")
+        raise R2CorruptJsonError(f"Estructura JSON inválida en {key}")
+    return data
+
+
+def iter_r2_keys(prefix: str, page_size: int = 1000):
+    """Generador que recorre TODAS las páginas de list_objects_v2 en R2 sin límite artificial de 1,000 objetos."""
+    cfg = _get_r2_client()
+    if cfg is None:
+        return
+    client, bucket = cfg
+    token: str | None = None
+    step = max(1, min(1000, int(page_size)))
+    try:
+        while True:
+            kwargs: dict[str, Any] = {
+                "Bucket": bucket,
+                "Prefix": prefix,
+                "MaxKeys": step,
+            }
+            if token:
+                kwargs["ContinuationToken"] = token
+            resp = client.list_objects_v2(**kwargs)
+            for item in resp.get("Contents") or []:
+                k = item.get("Key")
+                if k:
+                    yield str(k)
+            if not resp.get("IsTruncated"):
+                break
+            token = resp.get("NextContinuationToken")
+            if not token:
+                break
+    except Exception as exc:
+        print(f"[R2] Error temporal al listar prefijo {prefix} ({type(exc).__name__}).")
+        raise RuntimeError(f"Error temporal al listar R2 ({type(exc).__name__})") from exc
+
+
+def list_r2_keys(prefix: str, max_keys: int | None = None) -> list[str]:
+    """Lista claves existentes en R2 bajo un prefijo recorriendo todas las páginas (opcionalmente acotado)."""
+    keys: list[str] = []
+    for k in iter_r2_keys(prefix):
+        keys.append(k)
+        if max_keys is not None and len(keys) >= max_keys:
+            break
+    return keys

@@ -13,8 +13,8 @@ android {
         applicationId = "com.animedubad.player"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.2.3-beta"
+        versionCode = 7
+        versionName = "0.2.4-beta"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

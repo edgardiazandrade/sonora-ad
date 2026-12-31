@@ -18,17 +18,20 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.dnsoverhttps.DnsOverHttps
 import okio.BufferedSink
+import java.io.EOFException
 import java.io.File
 import java.io.IOException
 import java.net.ConnectException
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
+import kotlinx.coroutines.CancellationException
 
 @Serializable
 data class CatalogItem(
@@ -40,7 +43,22 @@ data class CatalogItem(
     val mode: String = "both",
     val tracks: List<String> = emptyList(),
     @SerialName("total_size_bytes") val totalSizeBytes: Long = 0L,
-)
+    @SerialName("created_at") val createdAt: String? = null,
+    @SerialName("media_type") val mediaType: String? = null,
+    val season: Int? = null,
+    val episode: Int? = null,
+    val year: Int? = null,
+    val language: String = "es-MX",
+    val edition: String? = null,
+) {
+    val resolvedMediaType: String
+        get() = mediaType?.lowercase()?.takeIf { it.isNotBlank() } ?: when {
+            season != null || episode != null -> "series"
+            sourceType == "community_movie" -> "movie"
+            sourceType == "community_series" -> "series"
+            else -> "youtube"
+        }
+}
 
 @Serializable
 data class CatalogResponse(
@@ -62,6 +80,7 @@ data class CreateJobPayload(
     val mode: String = "both",
     @SerialName("tts_provider") val ttsProvider: String = "device",
     val general: Boolean = true,
+    @SerialName("extended_ad") val extendedAd: Boolean = false,
     @SerialName("daily_token_limit") val dailyTokenLimit: Long? = null,
 )
 
@@ -209,6 +228,65 @@ internal class ResilientDns(
     }
 }
 
+/**
+ * Política de un único reintento automático para transferencias/descargas de video local:
+ * - Solo reintenta errores transitorios (nunca cancelaciones, 4xx, TLS ni duplicación de POST tras envío incierto).
+ * - Espera breve antes del único reintento; si falla de nuevo, propaga el error para alerta accesible + reintento manual.
+ */
+object LocalTransferRetryPolicy {
+    const val DEFAULT_DELAY_MS = 1800L
+
+    fun isTransientTransferError(error: Throwable, isIdempotentTransfer: Boolean): Boolean {
+        if (error is CancellationException || error is SSLException) return false
+        val msg = error.message.orEmpty().lowercase()
+        if (msg.contains("cancelad") ||
+            msg.contains("http 400") ||
+            msg.contains("http 401") ||
+            msg.contains("http 403") ||
+            msg.contains("http 404") ||
+            msg.contains("http 413") ||
+            msg.contains("http 422")
+        ) {
+            return false
+        }
+        if (!isIdempotentTransfer) {
+            // Para POST /jobs/upload: solo reintentar si falló ANTES de transmitir el cuerpo (cero duplicados)
+            return error is UnknownHostException || error is ConnectException
+        }
+        if (error is UnknownHostException ||
+            error is ConnectException ||
+            error is SocketTimeoutException ||
+            error is SocketException ||
+            error is EOFException ||
+            error is IOException
+        ) {
+            return true
+        }
+        return msg.contains("http 502") || msg.contains("http 503") || msg.contains("http 504")
+    }
+
+    inline fun <T> executeSingleAutoRetry(
+        isIdempotentTransfer: Boolean,
+        delayMs: Long = DEFAULT_DELAY_MS,
+        sleepFn: (Long) -> Unit = { Thread.sleep(it) },
+        onAutoRetry: () -> Unit = {},
+        block: () -> T,
+    ): T {
+        return try {
+            block()
+        } catch (firstErr: Throwable) {
+            if (!isTransientTransferError(firstErr, isIdempotentTransfer)) {
+                throw firstErr
+            }
+            onAutoRetry()
+            if (delayMs > 0L) {
+                sleepFn(delayMs)
+            }
+            block()
+        }
+    }
+}
+
 class BackendClient(private val repository: OverlayRepository) {
     companion object {
         const val DEFAULT_BACKEND_URL = "https://sonora-ad.onrender.com"
@@ -344,11 +422,51 @@ class BackendClient(private val repository: OverlayRepository) {
         return this
     }
 
-    suspend fun fetchCatalog(baseUrl: String): Result<List<CatalogItem>> = withContext(Dispatchers.IO) {
+    suspend fun fetchCatalog(
+        baseUrl: String,
+        limit: Int = 30,
+        offset: Int = 0,
+    ): Result<List<CatalogItem>> = withContext(Dispatchers.IO) {
         runCatching {
             val base = normalizeAndValidateBaseUrl(baseUrl)
-            val body = httpGetText("$base/catalog")
+            val safeLimit = limit.coerceIn(1, 200)
+            val safeOffset = offset.coerceAtLeast(0)
+            val body = httpGetText("$base/catalog?limit=$safeLimit&offset=$safeOffset")
             json.decodeFromString<CatalogResponse>(body).items
+        }.recoverCatching {
+            val tech = (it as? UserFacingNetworkException)?.technicalDetail ?: (it.message ?: it.toString())
+            throw UserFacingNetworkException(formatNetworkError(it), tech, it)
+        }
+    }
+
+    /**
+     * Descarga ligera, validada y atómica de guion de texto (manifest.json + package_meta.json)
+     * sin descargar archivos de audio TTS innecesarios ni invocar Gemini.
+     */
+    suspend fun downloadTextScriptPackage(
+        baseUrl: String,
+        videoId: String,
+    ): Result<InstalledOverlayPackage> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanId = videoId.trim()
+            require(cleanId.isNotBlank()) { "El identificador de video está vacío." }
+            // Evitar descargas duplicadas si ya existe un paquete válido en almacenamiento local
+            repository.findByVideoId(cleanId)?.let { existing ->
+                if (existing.manifest.segments.any { it.text.isNotBlank() }) {
+                    return@runCatching existing
+                }
+            }
+
+            val base = normalizeAndValidateBaseUrl(baseUrl)
+            val lookupText = httpGetText("$base/tracks/youtube/$cleanId")
+            val lookup = json.decodeFromString<TrackLookupResponse>(lookupText)
+
+            val manifestText = httpGetText("$base${lookup.manifestUrl}")
+            repository.saveDownloadedTextScript(
+                rawManifestJson = manifestText,
+                expectedVideoId = cleanId,
+                overwriteExisting = false,
+            ).installedPackage
         }.recoverCatching {
             val tech = (it as? UserFacingNetworkException)?.technicalDetail ?: (it.message ?: it.toString())
             throw UserFacingNetworkException(formatNetworkError(it), tech, it)
@@ -442,6 +560,7 @@ class BackendClient(private val repository: OverlayRepository) {
                 mode = mode,
                 ttsProvider = "device",
                 general = true,
+                extendedAd = repository.isExtendedAdEnabled(),
                 dailyTokenLimit = repository.getDailyTokenLimit(),
             )
             // isIdempotent = false: solo reintenta UnknownHostException (antes de abrir socket), evitando duplicados
@@ -527,7 +646,8 @@ class BackendClient(private val repository: OverlayRepository) {
             onProgress(8, "Enviando video local al servidor para análisis gratuito...", "")
             val encName = URLEncoder.encode(displayName.ifBlank { "video_local.mp4" }, "UTF-8")
             val encMode = URLEncoder.encode(mode, "UTF-8")
-            val uploadUrl = "$base/jobs/upload?filename=$encName&mode=$encMode"
+            val extParam = if (repository.isExtendedAdEnabled()) "&extended_ad=true" else ""
+            val uploadUrl = "$base/jobs/upload?filename=$encName&mode=$encMode$extParam"
 
             // Consultar tamaño solo para progreso; usar chunked (-1L) si el proveedor SAF no garantiza tamaño exacto
             // (evita que Content-Length > bytes reales bloquee request.stream() en el servidor al 25%)
@@ -585,8 +705,13 @@ class BackendClient(private val repository: OverlayRepository) {
                 }
             }
 
-            // isIdempotent = false: evita subidas duplicadas si ya comenzó a transmitirse
-            val respText = SafeRetryPolicy.execute(isIdempotent = false) {
+            // Un único reintento automático SOLO en errores transitorios previos al envío (evita duplicar POST /jobs/upload)
+            val respText = LocalTransferRetryPolicy.executeSingleAutoRetry(
+                isIdempotentTransfer = false,
+                onAutoRetry = {
+                    onProgress(8, "Error temporal de conexión. Reintentando envío automáticamente (1/1)...", "")
+                },
+            ) {
                 val req = Request.Builder()
                     .url(uploadUrl)
                     .withAuthHeaders(base = base, optionalFreeApiKey = optionalFreeApiKey)
@@ -649,7 +774,15 @@ class BackendClient(private val repository: OverlayRepository) {
             }
 
             onProgress(98, "Descargando guion ligero manifest.json...", job.liveSummary)
-            val pkg = downloadYouTubePackage(base, job.videoId).getOrThrow()
+            // Un único reintento automático en la descarga del resultado sin reiniciar el procesamiento en Gemini
+            val pkg = LocalTransferRetryPolicy.executeSingleAutoRetry(
+                isIdempotentTransfer = true,
+                onAutoRetry = {
+                    onProgress(98, "Error temporal al descargar resultado. Reintentando automáticamente (1/1)...", job.liveSummary)
+                },
+            ) {
+                downloadYouTubePackage(base, job.videoId).getOrThrow()
+            }
             onProgress(100, "¡Listo! Abriendo reproductor...", pkg.manifest.summary.ifBlank { job.liveSummary })
             pkg
         }.recoverCatching {

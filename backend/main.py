@@ -126,6 +126,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Fuerza la ruta clásica con yt-dlp en lugar del adaptador directo de Gemini para YouTube.",
     )
+    parser.add_argument(
+        "--extended-ad",
+        action="store_true",
+        help="Solicita audiodescripción extendida (prioriza conservar descripciones visuales aunque requieran pausa).",
+    )
     return parser.parse_args()
 
 
@@ -183,6 +188,7 @@ def main() -> int:
             chunk_sec=360,
             fps=0.5,
             general_video=args.general,
+            extended_ad=args.extended_ad,
             work_dir=work_dir,
         )
         suffix_by_mode = {"dub": "dub_script.json", "ad": "ad_script.json", "both": "script.json"}

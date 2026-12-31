@@ -2,38 +2,41 @@ package com.animedubad.player.ui
 
 import android.net.Uri
 import android.speech.tts.TextToSpeech
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VideoFile
@@ -42,6 +45,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -68,10 +72,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
-import com.animedubad.player.R
-import java.util.Locale
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
@@ -82,12 +85,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.ui.platform.LocalContext
+import com.animedubad.player.R
 import com.animedubad.player.data.AppUpdateInfo
+import com.animedubad.player.data.CatalogItem
+import com.animedubad.player.data.ExistingContentDetector
+import com.animedubad.player.data.ExistingCoverage
 import com.animedubad.player.data.InstalledOverlayPackage
+import com.animedubad.player.data.LibraryItemStatus
 import com.animedubad.player.data.YouTubeUrlParser
 import com.animedubad.player.player.DeviceVoiceOption
 import com.animedubad.player.player.loadInstalledSpanishVoices
@@ -101,10 +105,82 @@ import com.animedubad.player.ui.theme.TextPrimary
 import com.animedubad.player.ui.theme.TextSecondary
 import com.animedubad.player.ui.theme.VioletAccent
 import com.animedubad.player.ui.theme.YouTubeRed
+import java.util.Locale
 
+private enum class LibraryFilter(val labelEs: String) {
+    ALL("Todos"),
+    MOVIES("Películas"),
+    SERIES("Series"),
+    YOUTUBE("YouTube"),
+    DOWNLOADED("Descargados"),
+}
+
+private data class LibraryEntryUi(
+    val videoId: String,
+    val title: String,
+    val mediaType: String,
+    val sourceType: String,
+    val season: Int?,
+    val episode: Int?,
+    val year: Int?,
+    val language: String,
+    val edition: String?,
+    val mode: String,
+    val durationSec: Double,
+    val status: LibraryItemStatus,
+    val localPackage: InstalledOverlayPackage?,
+    val catalogItem: CatalogItem?,
+) {
+    fun mediaTypeLabelEs(): String = when (mediaType.lowercase()) {
+        "movie" -> "Película"
+        "series" -> "Serie"
+        "local" -> "Local"
+        else -> "YouTube"
+    }
+
+    fun coverageLabelEs(): String {
+        val pkg = localPackage
+        if (pkg != null) {
+            return when (ExistingContentDetector.coverageOf(pkg.manifest)) {
+                ExistingCoverage.AD_AND_DUB -> "Audiodescripción + Doblaje"
+                ExistingCoverage.AD_ONLY -> "Solo Audiodescripción"
+                ExistingCoverage.DUB_ONLY -> "Solo Doblaje"
+                ExistingCoverage.NONE -> "Sin pistas"
+            }
+        }
+        return when (mode.lowercase()) {
+            "ad" -> "Solo Audiodescripción"
+            "dub" -> "Solo Doblaje"
+            else -> "Audiodescripción + Doblaje"
+        }
+    }
+
+    fun metadataLine(): String {
+        val parts = mutableListOf(mediaTypeLabelEs())
+        if (season != null && episode != null) {
+            parts.add("T${season} • E${episode}")
+        } else if (season != null) {
+            parts.add("Temp. $season")
+        }
+        if (year != null && year > 1900) parts.add("$year")
+        if (!edition.isNullOrBlank()) parts.add(edition)
+        if (language.isNotBlank()) parts.add(language)
+        if (durationSec > 0.0) {
+            val mins = (durationSec / 60.0).toInt().coerceAtLeast(1)
+            parts.add("$mins min")
+        }
+        return parts.joinToString(" • ")
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HomeScreen(
     packages: List<InstalledOverlayPackage>,
+    catalogItems: List<CatalogItem>,
+    isLoadingCatalog: Boolean,
+    hasMoreCatalog: Boolean,
+    downloadingVideoId: String?,
     selectedLocalVideoUri: Uri?,
     selectedLocalVideoName: String?,
     statusMessage: String?,
@@ -125,7 +201,9 @@ fun HomeScreen(
     onProcessLocalVideo: (videoUri: Uri, displayName: String, mode: String) -> Unit,
     onPlayLocalVideoDirect: (videoUri: Uri) -> Unit,
     onImportOverlayFolder: () -> Unit,
-    onOpenSearch: (query: String) -> Unit,
+    onRefreshCatalog: () -> Unit,
+    onLoadMoreCatalog: () -> Unit,
+    onDownloadCatalogScript: (CatalogItem) -> Unit,
     onOpenPackage: (InstalledOverlayPackage) -> Unit,
     onDeletePackage: (InstalledOverlayPackage) -> Unit,
     onUnlinkLocalVideo: (InstalledOverlayPackage) -> Unit = {},
@@ -145,15 +223,97 @@ fun HomeScreen(
         autoReadSummary: Boolean,
     ) -> Unit,
 ) {
-    var selectedTab by remember { mutableIntStateOf(0) } // 0 = Enlace, 1 = Local
+    // Exactamente 3 pestañas principales: 0 = URL, 1 = Local, 2 = Búsqueda/descargas
+    var selectedTab by remember { mutableIntStateOf(0) }
     var urlInput by remember { mutableStateOf("") }
     var urlError by remember { mutableStateOf<String?>(null) }
     var searchQuery by remember { mutableStateOf("") }
-    var downloadsExpanded by remember { mutableStateOf(packages.isNotEmpty()) }
+    var selectedFilter by remember { mutableStateOf(LibraryFilter.ALL) }
+    var catalogLoadedOnce by remember { mutableStateOf(false) }
+
     var showApiDialog by remember { mutableStateOf(false) }
     var showSettingsPrompt by remember { mutableStateOf(false) }
+    var selectedEntryForDetail by remember { mutableStateOf<LibraryEntryUi?>(null) }
     var packagePendingDeleteMenu by remember { mutableStateOf<InstalledOverlayPackage?>(null) }
     var packagePendingOriginalDelete by remember { mutableStateOf<InstalledOverlayPackage?>(null) }
+
+    LaunchedEffect(selectedTab) {
+        if (selectedTab == 2 && !catalogLoadedOnce && catalogItems.isEmpty() && !isLoadingCatalog) {
+            catalogLoadedOnce = true
+            onRefreshCatalog()
+        }
+    }
+
+    val combinedEntries = remember(packages, catalogItems, downloadingVideoId, searchQuery, selectedFilter) {
+        val byId = linkedMapOf<String, LibraryEntryUi>()
+        packages.forEach { pkg ->
+            val m = pkg.manifest
+            val inferredMedia = m.mediaType?.takeIf { it.isNotBlank() }
+                ?: if (m.sourceType == "local") "local" else "youtube"
+            byId[m.videoId] = LibraryEntryUi(
+                videoId = m.videoId,
+                title = m.title,
+                mediaType = inferredMedia,
+                sourceType = m.sourceType,
+                season = m.season,
+                episode = m.episode,
+                year = m.year,
+                language = m.language,
+                edition = m.edition,
+                mode = m.mode,
+                durationSec = m.durationSec,
+                status = LibraryItemStatus.DOWNLOADED,
+                localPackage = pkg,
+                catalogItem = null,
+            )
+        }
+        catalogItems.forEach { item ->
+            val existing = byId[item.videoId]
+            val isDownloading = downloadingVideoId == item.videoId
+            if (existing != null) {
+                byId[item.videoId] = existing.copy(
+                    mediaType = item.resolvedMediaType,
+                    season = existing.season ?: item.season,
+                    episode = existing.episode ?: item.episode,
+                    year = existing.year ?: item.year,
+                    edition = existing.edition ?: item.edition,
+                    catalogItem = item,
+                )
+            } else {
+                byId[item.videoId] = LibraryEntryUi(
+                    videoId = item.videoId,
+                    title = item.title,
+                    mediaType = item.resolvedMediaType,
+                    sourceType = item.sourceType,
+                    season = item.season,
+                    episode = item.episode,
+                    year = item.year,
+                    language = item.language,
+                    edition = item.edition,
+                    mode = item.mode,
+                    durationSec = item.durationSec,
+                    status = if (isDownloading) LibraryItemStatus.PENDING_DOWNLOAD else LibraryItemStatus.AVAILABLE_IN_LIBRARY,
+                    localPackage = null,
+                    catalogItem = item,
+                )
+            }
+        }
+        val q = searchQuery.trim().lowercase()
+        byId.values.filter { entry ->
+            val matchesFilter = when (selectedFilter) {
+                LibraryFilter.ALL -> true
+                LibraryFilter.MOVIES -> entry.mediaType.equals("movie", ignoreCase = true)
+                LibraryFilter.SERIES -> entry.mediaType.equals("series", ignoreCase = true)
+                LibraryFilter.YOUTUBE -> entry.sourceType.equals("youtube", ignoreCase = true)
+                LibraryFilter.DOWNLOADED -> entry.status == LibraryItemStatus.DOWNLOADED
+            }
+            val matchesQuery = q.isEmpty() ||
+                entry.title.lowercase().contains(q) ||
+                entry.videoId.lowercase().contains(q) ||
+                entry.edition.orEmpty().lowercase().contains(q)
+            matchesFilter && matchesQuery
+        }
+    }
 
     Scaffold(
         containerColor = BgDeepNight,
@@ -165,7 +325,7 @@ fun HomeScreen(
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            // 1. Encabezado limpio estilo AudioDub AD
+            // 1. Encabezado limpio
             item {
                 Spacer(Modifier.height(8.dp))
                 Row(
@@ -182,7 +342,7 @@ fun HomeScreen(
                         ) {
                             Image(
                                 painter = painterResource(id = R.drawable.ic_launcher_foreground),
-                                contentDescription = "Logotipo de Sonora AD",
+                                contentDescription = null,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }
@@ -209,8 +369,9 @@ fun HomeScreen(
                         border = BorderStroke(1.dp, BorderSubtle),
                         modifier = Modifier
                             .size(48.dp)
-                            .semantics {
-                                contentDescription = "Ajustes y asistente de configuración"
+                            .clearAndSetSemantics {
+                                role = Role.Button
+                                contentDescription = "Ajustes y configuración"
                             },
                     ) {
                         Box(contentAlignment = Alignment.Center) {
@@ -261,10 +422,7 @@ fun HomeScreen(
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(48.dp)
-                                    .semantics {
-                                        contentDescription = "Descargar actualización de Sonora AD versión ${availableUpdate.latestVersion}"
-                                    },
+                                    .height(48.dp),
                             ) {
                                 Icon(Icons.Default.Download, contentDescription = null)
                                 Spacer(Modifier.width(8.dp))
@@ -295,7 +453,7 @@ fun HomeScreen(
                 }
             }
 
-            // 2. Dos pestañas principales: Enlace (URL) y Local
+            // 2. Navegación principal: exactamente 3 pestañas (URL, Local, Búsqueda/descargas)
             item {
                 Surface(
                     shape = RoundedCornerShape(28.dp),
@@ -310,7 +468,7 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         SegmentedTabButton(
-                            label = "Enlace",
+                            label = "URL",
                             icon = Icons.Default.Link,
                             isSelected = selectedTab == 0,
                             onClick = { selectedTab = 0 },
@@ -323,13 +481,20 @@ fun HomeScreen(
                             onClick = { selectedTab = 1 },
                             modifier = Modifier.weight(1f),
                         )
+                        SegmentedTabButton(
+                            label = "Búsqueda/descargas",
+                            icon = Icons.Default.Search,
+                            isSelected = selectedTab == 2,
+                            onClick = { selectedTab = 2 },
+                            modifier = Modifier.weight(1.4f),
+                        )
                     }
                 }
             }
 
-            // 3. Contenido de la pestaña activa (Enlace o Local), ambas con AD y AD + Doblaje
-            item {
-                if (selectedTab == 0) {
+            // 3. Contenido exclusivo de la pestaña activa
+            when (selectedTab) {
+                0 -> item {
                     UrlTabCard(
                         urlInput = urlInput,
                         urlError = urlError,
@@ -346,7 +511,9 @@ fun HomeScreen(
                             }
                         },
                     )
-                } else {
+                }
+
+                1 -> item {
                     LocalTabCard(
                         selectedVideoUri = selectedLocalVideoUri,
                         selectedVideoName = selectedLocalVideoName,
@@ -390,278 +557,248 @@ fun HomeScreen(
                         }
                     }
                 }
-            }
 
-            // 4. Sección combinada debajo de las pestañas: Buscador + Biblioteca
-            item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    HorizontalDivider(modifier = Modifier.weight(1f), color = BorderSubtle)
-                    Text(
-                        text = "  Buscar y biblioteca  ",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = TextSecondary,
-                        modifier = Modifier.semantics { heading() },
-                    )
-                    HorizontalDivider(modifier = Modifier.weight(1f), color = BorderSubtle)
-                }
-            }
-
-            item {
-                Card(
-                    shape = RoundedCornerShape(22.dp),
-                    colors = CardDefaults.cardColors(containerColor = SurfaceCard),
-                    border = BorderStroke(1.dp, BorderSubtle),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        OutlinedTextField(
-                            value = searchQuery,
-                            onValueChange = { searchQuery = it },
-                            label = { Text("Buscar pistas (URL y locales)") },
-                            placeholder = { Text("Título, serie o ID de video...") },
-                            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                            singleLine = true,
-                            shape = RoundedCornerShape(16.dp),
+                else -> {
+                    // Pestaña 3: Búsqueda/descargas (Biblioteca comunitaria + descargas locales)
+                    item {
+                        Card(
+                            shape = RoundedCornerShape(22.dp),
+                            colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                            border = BorderStroke(1.dp, BorderSubtle),
                             modifier = Modifier.fillMaxWidth(),
-                        )
-                        Button(
-                            onClick = { onOpenSearch(searchQuery.trim()) },
-                            shape = RoundedCornerShape(24.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = LavenderPrimary,
-                                contentColor = OnLavenderDark,
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(50.dp)
-                                .semantics {
-                                    contentDescription = "Buscar y abrir resultados en pestaña de búsqueda"
-                                },
                         ) {
-                            Icon(Icons.Default.Search, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text("Ver resultados", fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-                }
-            }
-
-            // 5. Pistas descargadas (desplegable y limpia)
-            item {
-                Card(
-                    shape = RoundedCornerShape(22.dp),
-                    colors = CardDefaults.cardColors(containerColor = SurfaceCard),
-                    border = BorderStroke(1.dp, BorderSubtle),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { downloadsExpanded = !downloadsExpanded }
-                                .padding(16.dp)
-                                .semantics {
-                                    contentDescription = "Pistas descargadas, ${packages.size} elementos, " +
-                                        if (downloadsExpanded) "expandido, tocar para contraer" else "contraído, tocar para expandir"
-                                },
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .clip(CircleShape)
-                                    .background(LavenderPrimary.copy(alpha = 0.2f)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(Icons.Default.Download, contentDescription = null, tint = LavenderPrimary)
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Pistas descargadas (${packages.size})",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = TextPrimary,
-                                )
-                                Text(
-                                    text = "Tu biblioteca personal",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = TextSecondary,
-                                )
-                            }
-                            Icon(
-                                imageVector = if (downloadsExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                contentDescription = null,
-                                tint = LavenderPrimary,
-                            )
-                        }
-
-                        AnimatedVisibility(visible = downloadsExpanded) {
                             Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                                modifier = Modifier.padding(16.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                if (packages.isEmpty()) {
-                                    Text(
-                                        text = "Aún no tienes pistas guardadas. Procesa un enlace o busca en la biblioteca comunitaria.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = TextSecondary,
-                                    )
-                                } else {
-                                    packages.forEach { pkg ->
-                                        val sizeKb = (pkg.totalSizeBytes / 1024L).coerceAtLeast(1L)
-                                        val sourceLabel = if (pkg.manifest.sourceType == "youtube") "YouTube" else "Local"
-                                        Surface(
-                                            shape = RoundedCornerShape(16.dp),
-                                            color = SurfaceCardElevated,
-                                            border = BorderStroke(1.dp, BorderSubtle),
-                                            modifier = Modifier.fillMaxWidth(),
-                                        ) {
-                                            Column(
-                                                modifier = Modifier.padding(12.dp),
-                                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                ) {
-                                                    Column(modifier = Modifier.weight(1f)) {
-                                                        Text(
-                                                            text = pkg.manifest.title,
-                                                            style = MaterialTheme.typography.titleSmall,
-                                                            color = TextPrimary,
-                                                            maxLines = 2,
-                                                            overflow = TextOverflow.Ellipsis,
-                                                        )
-                                                        Text(
-                                                            text = "$sizeKb KB • $sourceLabel",
-                                                            style = MaterialTheme.typography.bodySmall,
-                                                            color = TextSecondary,
-                                                        )
-                                                    }
-                                                    IconButton(
-                                                        onClick = {
-                                                            if (pkg.manifest.sourceType == "local") {
-                                                                packagePendingDeleteMenu = pkg
-                                                            } else {
-                                                                onDeletePackage(pkg)
-                                                            }
-                                                        },
-                                                        modifier = Modifier.semantics {
-                                                            contentDescription = if (pkg.manifest.sourceType == "local") {
-                                                                "Opciones de eliminación o desvinculación para ${pkg.manifest.title}"
-                                                            } else {
-                                                                "Eliminar ${pkg.manifest.title}"
-                                                            }
-                                                        },
-                                                    ) {
-                                                        Icon(Icons.Default.Delete, contentDescription = null, tint = LavenderPrimary)
-                                                    }
-                                                }
-                                                if (pkg.manifest.sourceType == "local") {
-                                                    OutlinedButton(
-                                                        onClick = { onRelinkLocalVideo(pkg) },
-                                                        shape = RoundedCornerShape(22.dp),
-                                                        border = BorderStroke(1.dp, BorderSubtle),
-                                                        modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .height(48.dp)
-                                                            .semantics {
-                                                                contentDescription = "Volver a vincular video original para ${pkg.manifest.title}"
-                                                            },
-                                                    ) {
-                                                        Text("Volver a vincular video", color = TextPrimary)
-                                                    }
-                                                }
-                                                Button(
-                                                    onClick = { onOpenPackage(pkg) },
-                                                    shape = RoundedCornerShape(22.dp),
-                                                    colors = ButtonDefaults.buttonColors(
-                                                        containerColor = LavenderPrimary,
-                                                        contentColor = OnLavenderDark,
-                                                    ),
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .height(46.dp)
-                                                        .semantics {
-                                                            contentDescription = "Reproducir ${pkg.manifest.title}"
-                                                        },
-                                                ) {
-                                                    Icon(Icons.Default.PlayArrow, contentDescription = null)
-                                                    Spacer(Modifier.width(6.dp))
-                                                    Text("Reproducir", fontWeight = FontWeight.SemiBold)
-                                                }
-                                            }
-                                        }
+                                Text(
+                                    text = "Biblioteca y descargas",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = TextPrimary,
+                                    modifier = Modifier.semantics { heading() },
+                                )
+                                OutlinedTextField(
+                                    value = searchQuery,
+                                    onValueChange = { searchQuery = it },
+                                    label = { Text("Buscar por título, serie o ID") },
+                                    placeholder = { Text("Película, serie, YouTube o local...") },
+                                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(16.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    LibraryFilter.entries.forEach { filter ->
+                                        FilterChip(
+                                            selected = selectedFilter == filter,
+                                            onClick = { selectedFilter = filter },
+                                            label = { Text(filter.labelEs) },
+                                        )
                                     }
+                                }
+                                OutlinedButton(
+                                    onClick = onRefreshCatalog,
+                                    enabled = !isLoadingCatalog,
+                                    shape = RoundedCornerShape(20.dp),
+                                    border = BorderStroke(1.dp, BorderSubtle),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp),
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(if (isLoadingCatalog) "Actualizando biblioteca..." else "Actualizar biblioteca comunitaria")
                                 }
                             }
                         }
                     }
-                }
-            }
 
-            // 6. Acceso directo a Biblioteca comunitaria (abre pantalla de resultados)
-            item {
-                Card(
-                    onClick = { onOpenSearch("") },
-                    shape = RoundedCornerShape(22.dp),
-                    colors = CardDefaults.cardColors(containerColor = SurfaceCard),
-                    border = BorderStroke(1.dp, BorderSubtle),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .semantics {
-                            contentDescription = "Biblioteca comunitaria. Descarga contenido gratuito"
-                        },
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(CircleShape)
-                                .background(VioletAccent.copy(alpha = 0.25f)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(Icons.Default.Groups, contentDescription = null, tint = LavenderPrimary)
+                    if (combinedEntries.isEmpty()) {
+                        item {
+                            Card(
+                                shape = RoundedCornerShape(18.dp),
+                                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                                border = BorderStroke(1.dp, BorderSubtle),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = if (isLoadingCatalog) {
+                                        "Cargando biblioteca comunitaria..."
+                                    } else {
+                                        "No hay resultados para este filtro. Actualiza la biblioteca o procesa un video desde las pestañas URL o Local."
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = TextSecondary,
+                                    modifier = Modifier.padding(16.dp),
+                                )
+                            }
                         }
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Biblioteca comunitaria",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = TextPrimary,
-                            )
-                            Text(
-                                text = "Explora y descarga contenido gratuito",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TextSecondary,
+                    } else {
+                        items(combinedEntries, key = { it.videoId }) { entry ->
+                            LibraryEntryCard(
+                                entry = entry,
+                                onOpenDetail = { selectedEntryForDetail = entry },
+                                onManageDelete = { pkg ->
+                                    if (pkg.manifest.sourceType == "local") {
+                                        packagePendingDeleteMenu = pkg
+                                    } else {
+                                        onDeletePackage(pkg)
+                                    }
+                                },
                             )
                         }
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = LavenderPrimary,
-                        )
+                    }
+
+                    if (hasMoreCatalog) {
+                        item {
+                            OutlinedButton(
+                                onClick = onLoadMoreCatalog,
+                                enabled = !isLoadingCatalog,
+                                shape = RoundedCornerShape(22.dp),
+                                border = BorderStroke(1.dp, LavenderPrimary),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp),
+                            ) {
+                                Text(
+                                    text = if (isLoadingCatalog) "Cargando..." else "Cargar más resultados",
+                                    color = LavenderPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
                     }
                 }
             }
 
             item { Spacer(Modifier.height(24.dp)) }
         }
+    }
+
+    // Diálogo de detalles y confirmación antes de abrir el reproductor (nunca salta directo al reproductor)
+    selectedEntryForDetail?.let { entry ->
+        val localPkg = entry.localPackage
+        val isDownloading = downloadingVideoId == entry.videoId
+        AlertDialog(
+            onDismissRequest = { selectedEntryForDetail = null },
+            containerColor = SurfaceCard,
+            title = {
+                Text(
+                    text = entry.title,
+                    color = TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.semantics { heading() },
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = entry.metadataLine(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                    )
+                    Text(
+                        text = "Estado: ${if (isDownloading) LibraryItemStatus.PENDING_DOWNLOAD.labelEs else entry.status.labelEs}",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = LavenderPrimary,
+                    )
+                    Text(
+                        text = "Disponibilidad: ${entry.coverageLabelEs()}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextPrimary,
+                    )
+                    val summary = localPkg?.manifest?.summary.orEmpty().trim()
+                    if (summary.isNotBlank()) {
+                        HorizontalDivider(color = BorderSubtle)
+                        Text(
+                            text = summary,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (localPkg == null && entry.catalogItem != null) {
+                        Text(
+                            text = "Descarga ligera: solo descarga el guion en texto para reproducirlo con las voces TTS de tu teléfono (sin gastar cuota de Gemini).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary,
+                        )
+                    }
+                    if (localPkg != null && localPkg.manifest.sourceType == "local") {
+                        OutlinedButton(
+                            onClick = {
+                                selectedEntryForDetail = null
+                                onRelinkLocalVideo(localPkg)
+                            },
+                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Volver a vincular video", color = TextPrimary)
+                        }
+                    }
+                    if (localPkg != null) {
+                        OutlinedButton(
+                            onClick = {
+                                selectedEntryForDetail = null
+                                if (localPkg.manifest.sourceType == "local") {
+                                    packagePendingDeleteMenu = localPkg
+                                } else {
+                                    onDeletePackage(localPkg)
+                                }
+                            },
+                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Eliminar o gestionar", color = TextPrimary)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (localPkg != null) {
+                    Button(
+                        onClick = {
+                            selectedEntryForDetail = null
+                            onOpenPackage(localPkg)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = LavenderPrimary,
+                            contentColor = OnLavenderDark,
+                        ),
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Reproducir", fontWeight = FontWeight.Bold)
+                    }
+                } else if (entry.catalogItem != null) {
+                    Button(
+                        onClick = {
+                            val item = entry.catalogItem
+                            selectedEntryForDetail = null
+                            onDownloadCatalogScript(item)
+                        },
+                        enabled = !isDownloading,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = LavenderPrimary,
+                            contentColor = OnLavenderDark,
+                        ),
+                    ) {
+                        Icon(Icons.Default.CloudDownload, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isDownloading) "Descargando..." else "Descargar guion", fontWeight = FontWeight.Bold)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { selectedEntryForDetail = null }) {
+                    Text("Cerrar", color = TextSecondary)
+                }
+            },
+        )
     }
 
     packagePendingDeleteMenu?.let { pkg ->
@@ -780,7 +917,7 @@ fun HomeScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "El asistente conservará tus preferencias actuales (API, voces, velocidad y límite diario). También puedes abrir los ajustes avanzados.",
+                        text = "El asistente conservará tus preferencias actuales (voces, AD extendida y ajustes). También puedes abrir la Configuración avanzada.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary,
                     )
@@ -792,7 +929,7 @@ fun HomeScreen(
                         shape = RoundedCornerShape(18.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("Abrir ajustes avanzados", color = TextPrimary)
+                        Text("Configuración avanzada", color = TextPrimary)
                     }
                 }
             },
@@ -807,7 +944,7 @@ fun HomeScreen(
                         contentColor = OnLavenderDark,
                     ),
                 ) {
-                    Text("Sí, configurar", fontWeight = FontWeight.Bold)
+                    Text("Sí, abrir asistente", fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
@@ -840,6 +977,62 @@ fun HomeScreen(
 }
 
 @Composable
+private fun LibraryEntryCard(
+    entry: LibraryEntryUi,
+    onOpenDetail: () -> Unit,
+    onManageDelete: (InstalledOverlayPackage) -> Unit,
+) {
+    Surface(
+        onClick = onOpenDetail,
+        shape = RoundedCornerShape(18.dp),
+        color = SurfaceCard,
+        border = BorderStroke(1.dp, BorderSubtle),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = entry.title,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    color = TextPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = entry.metadataLine(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary,
+                )
+                Text(
+                    text = "${entry.status.labelEs} • ${entry.coverageLabelEs()}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = LavenderPrimary,
+                )
+            }
+            if (entry.localPackage != null) {
+                IconButton(
+                    onClick = { onManageDelete(entry.localPackage) },
+                    modifier = Modifier.clearAndSetSemantics {
+                        role = Role.Button
+                        contentDescription = "Gestionar o eliminar ${entry.title}"
+                    },
+                ) {
+                    Icon(Icons.Default.Delete, contentDescription = null, tint = LavenderPrimary)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun SegmentedTabButton(
     label: String,
     icon: ImageVector,
@@ -853,28 +1046,32 @@ private fun SegmentedTabButton(
         color = if (isSelected) LavenderPrimary else Color.Transparent,
         modifier = modifier
             .height(48.dp)
-            .semantics {
+            .clearAndSetSemantics {
                 role = Role.Tab
                 selected = isSelected
-                contentDescription = "Pestaña $label"
+                contentDescription = label
             },
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 6.dp),
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
                 tint = if (isSelected) OnLavenderDark else TextSecondary,
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(18.dp),
             )
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(4.dp))
             Text(
                 text = label,
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                 color = if (isSelected) OnLavenderDark else TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -949,7 +1146,7 @@ private fun UrlTabCard(
             )
             ActionPillButton(
                 title = "Procesar AD + Doblaje",
-                subtitle = "Prioriza subtítulos, texto en imagen y voz",
+                subtitle = "Audiodescripción y diálogos en español",
                 icon = Icons.Default.Headphones,
                 onClick = { onProcessMode("both") },
             )
@@ -1040,8 +1237,7 @@ private fun LocalTabCard(
                     border = BorderStroke(1.dp, BorderSubtle),
                     modifier = Modifier
                         .weight(1f)
-                        .height(48.dp)
-                        .semantics { contentDescription = "Importar carpeta con manifest.json" },
+                        .height(48.dp),
                 ) {
                     Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
@@ -1053,8 +1249,7 @@ private fun LocalTabCard(
                     border = BorderStroke(1.dp, BorderSubtle),
                     modifier = Modifier
                         .weight(1f)
-                        .height(48.dp)
-                        .semantics { contentDescription = "Reproducir video local sin procesar" },
+                        .height(48.dp),
                 ) {
                     Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
@@ -1081,8 +1276,7 @@ private fun ActionPillButton(
         ),
         modifier = Modifier
             .fillMaxWidth()
-            .height(60.dp)
-            .semantics { contentDescription = "$title. $subtitle" },
+            .height(60.dp),
     ) {
         Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp))
         Spacer(Modifier.width(10.dp))
@@ -1180,13 +1374,17 @@ private fun FreeApiSettingsDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Ajustes de Sonora AD") },
+        title = {
+            Text(
+                text = "Configuración avanzada",
+                modifier = Modifier.semantics { heading() },
+            )
+        },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                // Opción accesible: un solo foco TalkBack con Role.Switch (sin acciones duplicadas)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1304,7 +1502,7 @@ private fun FreeApiSettingsDialog(
                 OutlinedTextField(
                     value = apiKey,
                     onValueChange = { apiKey = it },
-                    label = { Text("GEMINI_API_KEY (opcional)") },
+                    label = { Text("API de Gemini (opcional)") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
@@ -1373,18 +1571,15 @@ private fun VoicePickerRow(
     ) {
         OutlinedButton(
             onClick = onCycle,
-            modifier = Modifier
-                .weight(1f)
-                .semantics {
-                    contentDescription = "Cambiar voz de $roleLabel. Actual: $currentVoiceLabel"
-                },
+            modifier = Modifier.weight(1f),
         ) {
             Text("$roleLabel: $currentVoiceLabel", maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         IconButton(
             onClick = onPreview,
-            modifier = Modifier.semantics {
-                contentDescription = "Escuchar vista previa de voz $roleLabel"
+            modifier = Modifier.clearAndSetSemantics {
+                role = Role.Button
+                contentDescription = "Escuchar muestra de $roleLabel"
             },
         ) {
             Icon(Icons.Default.PlayArrow, contentDescription = null, tint = LavenderPrimary)

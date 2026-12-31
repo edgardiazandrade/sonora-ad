@@ -2,6 +2,8 @@ package com.animedubad.player.player
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -11,6 +13,7 @@ import android.speech.tts.Voice
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import com.animedubad.player.data.DuckingRegion
+import com.animedubad.player.data.ExtendedAdPlaybackPolicy
 import com.animedubad.player.data.InstalledOverlayPackage
 import com.animedubad.player.data.ScriptSegment
 import java.util.Locale
@@ -218,6 +221,132 @@ object TtsRateCalculator {
 }
 
 /**
+ * Máquina de estados determinista para Audiodescripción Extendida:
+ * - Detecta colisiones AD vs diálogo y descripciones largas que requieren pausa.
+ * - Evita pausas duplicadas, bucles pausa/reanudación, reproducción repetida y pausas infinitas.
+ * - Recupera el flujo ante errores/timeout de TTS, seeks o cambio de modalidad en vivo.
+ */
+class ExtendedAdCoordinator {
+    data class TriggerDecision(
+        val shouldSpeak: Boolean,
+        val shouldPauseVideo: Boolean,
+        val speechRate: Float,
+        val estimatedDurationSec: Double,
+    )
+
+    val spokenIndices: MutableSet<Int> = mutableSetOf()
+    var pausedForSegmentIndex: Int? = null
+        private set
+    var lastEffectiveSec: Double = 0.0
+
+    fun adOverlapsDialogue(adSeg: ScriptSegment, allSegments: List<ScriptSegment>): Boolean {
+        if (adSeg.type != "ad") return false
+        val adEnd = maxOf(adSeg.startSec + 0.3, adSeg.endSec)
+        return allSegments.any { other ->
+            if (other.type != "dialogue") return@any false
+            val dEnd = maxOf(other.startSec + 0.3, other.endSec)
+            adSeg.startSec < (dEnd - 0.15) && adEnd > (other.startSec + 0.15)
+        }
+    }
+
+    fun evaluateTrigger(
+        index: Int,
+        seg: ScriptSegment,
+        allSegments: List<ScriptSegment>,
+        baseSpeechRate: Float,
+        extendedAdEnabled: Boolean,
+    ): TriggerDecision {
+        val text = seg.text.trim()
+        if (text.isBlank() || index in spokenIndices) {
+            return TriggerDecision(
+                shouldSpeak = false,
+                shouldPauseVideo = false,
+                speechRate = baseSpeechRate.coerceIn(TtsRateCalculator.MIN_RATE, TtsRateCalculator.MAX_RATE),
+                estimatedDurationSec = 0.0,
+            )
+        }
+        val isAd = seg.type == "ad"
+        val availSec = (seg.endSec - seg.startSec).coerceAtLeast(1.2)
+        val words = text.split(Regex("\\s+")).size
+        val rateDecision = TtsRateCalculator.computeSafeSpeechRate(
+            baseSpeechRate = baseSpeechRate,
+            emotion = seg.emotion,
+            isAd = isAd,
+            extendedAdEnabled = extendedAdEnabled,
+            availSec = availSec,
+            wordCount = words,
+        )
+        val overlapsDialogue = isAd && adOverlapsDialogue(seg, allSegments)
+        val shouldPause = isAd &&
+            extendedAdEnabled &&
+            (rateDecision.shouldPauseForExtendedAd || overlapsDialogue) &&
+            pausedForSegmentIndex != index
+
+        spokenIndices.add(index)
+        if (shouldPause) {
+            pausedForSegmentIndex = index
+        }
+        val estSec = words / (2.7 * rateDecision.speechRate.coerceAtLeast(0.75f))
+        return TriggerDecision(
+            shouldSpeak = true,
+            shouldPauseVideo = shouldPause,
+            speechRate = rateDecision.speechRate,
+            estimatedDurationSec = estSec,
+        )
+    }
+
+    fun onTtsCompleted(segmentIndex: Int?): Boolean {
+        val pausedIdx = pausedForSegmentIndex ?: return false
+        if (segmentIndex != null && segmentIndex != pausedIdx) return false
+        pausedForSegmentIndex = null
+        return true
+    }
+
+    fun onTtsErrorOrTimeout(): Boolean {
+        if (pausedForSegmentIndex == null) return false
+        pausedForSegmentIndex = null
+        return true
+    }
+
+    fun onSeek(targetSec: Double, activeSegments: List<ScriptSegment>): Boolean {
+        val wasPaused = pausedForSegmentIndex != null
+        pausedForSegmentIndex = null
+        lastEffectiveSec = targetSec.coerceAtLeast(0.0)
+        spokenIndices.clear()
+        if (lastEffectiveSec > 0.5) {
+            activeSegments.forEachIndexed { idx, seg ->
+                val windowEnd = maxOf(seg.endSec, seg.startSec + 1.5)
+                if (windowEnd < lastEffectiveSec - 0.5) {
+                    spokenIndices.add(idx)
+                }
+            }
+        }
+        return wasPaused
+    }
+
+    fun onModeToggled(currentSec: Double, newActiveSegments: List<ScriptSegment>): Boolean {
+        val wasPaused = pausedForSegmentIndex != null
+        pausedForSegmentIndex = null
+        spokenIndices.clear()
+        if (currentSec > 0.5) {
+            newActiveSegments.forEachIndexed { idx, seg ->
+                val windowEnd = maxOf(seg.endSec, seg.startSec + 1.5)
+                if (windowEnd < currentSec - 0.5) {
+                    spokenIndices.add(idx)
+                }
+            }
+        }
+        return wasPaused
+    }
+
+    fun reset() {
+        pausedForSegmentIndex = null
+        spokenIndices.clear()
+        lastEffectiveSec = 0.0
+    }
+}
+
+/**
  * Sincroniza:
  * 1) El motor TTS nativo ilimitado de Android (mismo motor de TalkBack) con voces separadas
  *    para AD vs Doblaje, velocidad configurable y Modo AD Extendida (pausa/reanuda video), O
@@ -232,6 +361,60 @@ class OverlaySyncController(
     val audioPlayer: ExoPlayer = ExoPlayer.Builder(context).build()
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private var hasAudioFocus: Boolean = false
+    private var pausedByTransientFocusLoss: Boolean = false
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                hasAudioFocus = false
+                pausedByTransientFocusLoss = false
+                mainHandler.post { onRequestVideoPause() }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                if (isVideoPlaying) {
+                    pausedByTransientFocusLoss = true
+                    mainHandler.post { onRequestVideoPause() }
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                audioPlayer.volume = 0.25f
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                hasAudioFocus = true
+                audioPlayer.volume = 1.0f
+                if (pausedByTransientFocusLoss) {
+                    pausedByTransientFocusLoss = false
+                    mainHandler.post { onRequestVideoResume() }
+                }
+            }
+        }
+    }
+    private val audioFocusRequest: AudioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+        .setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+        )
+        .setWillPauseWhenDucked(false)
+        .setOnAudioFocusChangeListener(audioFocusListener, mainHandler)
+        .build()
+
+    fun requestAudioFocusForPlayback(): Boolean {
+        if (hasAudioFocus) return true
+        val res = runCatching { audioManager?.requestAudioFocus(audioFocusRequest) }.getOrNull()
+        hasAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        return hasAudioFocus
+    }
+
+    fun abandonAudioFocus() {
+        if (!hasAudioFocus) return
+        runCatching { audioManager?.abandonAudioFocusRequest(audioFocusRequest) }
+        hasAudioFocus = false
+        pausedByTransientFocusLoss = false
+    }
+
     private var deviceTts: TextToSpeech? = null
     private var ttsReady: Boolean = false
     private var ttsSpeakingNow: Boolean = false
@@ -249,14 +432,13 @@ class OverlaySyncController(
     private var extraVoiceName: String = ""
     private var baseSpeechRate: Float = 1.05f
     private var extendedAdEnabled: Boolean = false
-    private var pausedByExtendedAd: Boolean = false
+    private val extendedCoordinator = ExtendedAdCoordinator()
+    private var extendedAdWatchdog: Runnable? = null
 
     private var currentPackage: InstalledOverlayPackage? = null
     private var activeTrackKey: String = "original"
     private var activeDuckingRegions: List<DuckingRegion> = emptyList()
     private var activeSegments: List<ScriptSegment> = emptyList()
-    private val spokenIndices = mutableSetOf<Int>()
-    private var lastEffectiveSec: Double = 0.0
 
     private var backgroundMode: BackgroundAudioMode = BackgroundAudioMode.AUTO_DUCKING
     private var offsetMs: Long = 0L
@@ -294,24 +476,27 @@ class OverlaySyncController(
                 tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         ttsSpeakingNow = true
-                        updateDucking(lastEffectiveSec)
+                        updateDucking(extendedCoordinator.lastEffectiveSec)
                     }
 
                     override fun onDone(utteranceId: String?) {
                         ttsSpeakingNow = false
-                        updateDucking(lastEffectiveSec)
-                        if (pausedByExtendedAd && utteranceId?.startsWith("ext_ad_") == true) {
-                            pausedByExtendedAd = false
-                            mainHandler.post { onRequestVideoResume() }
+                        updateDucking(extendedCoordinator.lastEffectiveSec)
+                        if (utteranceId?.startsWith("ext_ad_") == true) {
+                            val idx = utteranceId.removePrefix("ext_ad_").toIntOrNull()
+                            cancelExtendedAdWatchdog()
+                            if (extendedCoordinator.onTtsCompleted(idx)) {
+                                mainHandler.post { onRequestVideoResume() }
+                            }
                         }
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
                         ttsSpeakingNow = false
-                        updateDucking(lastEffectiveSec)
-                        if (pausedByExtendedAd) {
-                            pausedByExtendedAd = false
+                        updateDucking(extendedCoordinator.lastEffectiveSec)
+                        cancelExtendedAdWatchdog()
+                        if (extendedCoordinator.onTtsErrorOrTimeout()) {
                             mainHandler.post { onRequestVideoResume() }
                         }
                     }
@@ -334,12 +519,63 @@ class OverlaySyncController(
         speed: Float,
         extendedAd: Boolean,
     ) {
+        val extendedChanged = (extendedAdEnabled != extendedAd)
         adVoiceName = adVoice
         maleVoiceName = maleVoice
         femaleVoiceName = femaleVoice
         extraVoiceName = extraVoice
         baseSpeechRate = speed.coerceIn(0.75f, 1.8f)
         extendedAdEnabled = extendedAd
+        if (extendedChanged && isDeviceTtsTrack(activeTrackKey)) {
+            rebuildActiveSegmentsForCurrentTrack(preservePositionSec = extendedCoordinator.lastEffectiveSec)
+        }
+    }
+
+    private fun cancelExtendedAdWatchdog() {
+        extendedAdWatchdog?.let { mainHandler.removeCallbacks(it) }
+        extendedAdWatchdog = null
+    }
+
+    private fun scheduleExtendedAdWatchdog(estimatedSec: Double) {
+        cancelExtendedAdWatchdog()
+        val timeoutMs = ((estimatedSec + 8.0) * 1000.0).toLong().coerceIn(6_000L, 45_000L)
+        val task = Runnable {
+            if (extendedCoordinator.onTtsErrorOrTimeout()) {
+                ttsSpeakingNow = false
+                updateDucking(extendedCoordinator.lastEffectiveSec)
+                onRequestVideoResume()
+            }
+        }
+        extendedAdWatchdog = task
+        mainHandler.postDelayed(task, timeoutMs)
+    }
+
+    private fun rebuildActiveSegmentsForCurrentTrack(preservePositionSec: Double? = null) {
+        val pkg = currentPackage ?: return
+        val filtered = ExtendedAdPlaybackPolicy.selectPlayableSegments(
+            originalSegments = pkg.manifest.segments,
+            trackKey = activeTrackKey,
+            extendedAdEnabled = extendedAdEnabled,
+        )
+        activeSegments = filtered.playableSegments
+        val wasPaused = extendedCoordinator.onModeToggled(
+            currentSec = preservePositionSec ?: 0.0,
+            newActiveSegments = activeSegments,
+        )
+        if (wasPaused && !extendedAdEnabled) {
+            cancelExtendedAdWatchdog()
+            mainHandler.post { onRequestVideoResume() }
+        }
+    }
+
+    fun restartFromBeginning() {
+        stopDeviceTts()
+        extendedCoordinator.reset()
+        lastVideoPosMs = 0L
+        if (!isDeviceTtsTrack(activeTrackKey) && activeTrackKey != "original") {
+            audioPlayer.seekTo(0L)
+        }
+        updateDucking(0.0)
     }
 
     private fun isDeviceTtsTrack(trackKey: String): Boolean = trackKey.startsWith("tts_")
@@ -363,7 +599,7 @@ class OverlaySyncController(
     fun selectTrack(trackKey: String) {
         activeTrackKey = trackKey
         stopDeviceTts()
-        spokenIndices.clear()
+        extendedCoordinator.reset()
 
         val pkg = currentPackage
         if (trackKey == "original" || pkg == null) {
@@ -379,15 +615,7 @@ class OverlaySyncController(
             audioPlayer.pause()
             audioPlayer.clearMediaItems()
             activeDuckingRegions = emptyList()
-            activeSegments = pkg.manifest.segments
-                .filter { seg ->
-                    when (trackKey) {
-                        "tts_ad" -> seg.type == "ad"
-                        "tts_dub" -> seg.type == "dialogue"
-                        else -> true
-                    }
-                }
-                .sortedBy { it.startSec }
+            rebuildActiveSegmentsForCurrentTrack(preservePositionSec = lastVideoPosMs / 1000.0)
             updateDucking(lastVideoPosMs / 1000.0)
             return
         }
@@ -414,7 +642,7 @@ class OverlaySyncController(
     fun setOffsetMs(newOffsetMs: Long) {
         offsetMs = newOffsetMs.coerceIn(-5000L, 5000L)
         if (isDeviceTtsTrack(activeTrackKey)) {
-            spokenIndices.clear()
+            extendedCoordinator.onSeek(extendedCoordinator.lastEffectiveSec, activeSegments)
         } else if (activeTrackKey != "original") {
             val targetMs = (lastVideoPosMs + offsetMs).coerceAtLeast(0L)
             audioPlayer.seekTo(targetMs)
@@ -423,7 +651,7 @@ class OverlaySyncController(
 
     fun setBackgroundMode(mode: BackgroundAudioMode) {
         backgroundMode = mode
-        updateDucking(lastEffectiveSec)
+        updateDucking(extendedCoordinator.lastEffectiveSec)
     }
 
     fun onVideoStateChanged(playing: Boolean) {
@@ -436,7 +664,7 @@ class OverlaySyncController(
         if (isDeviceTtsTrack(activeTrackKey)) {
             audioPlayer.playWhenReady = false
             // Si pausó el usuario manualmente (no por AD Extendida), detener TTS
-            if (!playing && !pausedByExtendedAd) {
+            if (!playing && extendedCoordinator.pausedForSegmentIndex == null) {
                 stopDeviceTts()
             }
             return
@@ -463,7 +691,7 @@ class OverlaySyncController(
             return
         }
 
-        lastEffectiveSec = effectiveSec
+        extendedCoordinator.lastEffectiveSec = effectiveSec
         val expectedAudioMs = (videoPosMs + offsetMs).coerceAtLeast(0L)
         val driftMs = abs(audioPlayer.currentPosition - expectedAudioMs)
         if (driftMs > 180L) {
@@ -473,29 +701,25 @@ class OverlaySyncController(
     }
 
     private fun handleDeviceTtsTick(effectiveSec: Double) {
-        if (abs(effectiveSec - lastEffectiveSec) > 1.8) {
+        if (abs(effectiveSec - extendedCoordinator.lastEffectiveSec) > 1.8) {
             stopDeviceTts()
-            spokenIndices.removeAll { idx ->
-                val seg = activeSegments.getOrNull(idx)
-                seg != null && seg.startSec >= effectiveSec - 0.5
-            }
+            extendedCoordinator.onSeek(effectiveSec, activeSegments)
         }
-        lastEffectiveSec = effectiveSec
+        extendedCoordinator.lastEffectiveSec = effectiveSec
 
         if (!isVideoPlaying || !ttsReady || activeSegments.isEmpty()) return
 
         // Anticipación de 0.30s para compensar latencia de arranque del motor TTS de Android
         val triggerSec = effectiveSec + 0.30
         for (i in activeSegments.indices) {
-            if (i in spokenIndices) continue
+            if (i in extendedCoordinator.spokenIndices) continue
             val seg = activeSegments[i]
             val windowEnd = maxOf(seg.endSec, seg.startSec + 1.5) + 0.8
             if (triggerSec >= seg.startSec && effectiveSec <= windowEnd) {
-                spokenIndices.add(i)
                 speakSegmentWithDeviceTts(seg, i)
                 break
             } else if (effectiveSec > windowEnd) {
-                spokenIndices.add(i)
+                extendedCoordinator.spokenIndices.add(i)
             }
         }
     }
@@ -504,6 +728,16 @@ class OverlaySyncController(
         val tts = deviceTts ?: return
         val text = seg.text.trim()
         if (text.isBlank()) return
+
+        val allManifestSegments = currentPackage?.manifest?.segments ?: activeSegments
+        val decision = extendedCoordinator.evaluateTrigger(
+            index = index,
+            seg = seg,
+            allSegments = allManifestSegments,
+            baseSpeechRate = baseSpeechRate,
+            extendedAdEnabled = extendedAdEnabled,
+        )
+        if (!decision.shouldSpeak) return
 
         val isAd = seg.type == "ad"
         val chosenVoiceName = when {
@@ -539,40 +773,33 @@ class OverlaySyncController(
         val thoughtDelta = if (!isAd && seg.isThought) -0.04f else 0.0f
         val pitch = (basePitch + emotionPitchDelta + thoughtDelta).coerceIn(0.75f, 1.30f)
 
-        val availSec = (seg.endSec - seg.startSec).coerceAtLeast(1.2)
-        val words = text.split(Regex("\\s+")).size
-        val rateDecision = TtsRateCalculator.computeSafeSpeechRate(
-            baseSpeechRate = baseSpeechRate,
-            emotion = seg.emotion,
-            isAd = isAd,
-            extendedAdEnabled = extendedAdEnabled,
-            availSec = availSec,
-            wordCount = words,
-        )
-        val shouldPauseForExtendedAd = rateDecision.shouldPauseForExtendedAd
-        val rate = rateDecision.speechRate
-
         currentTtsDuckVolume = if (isAd) 20 else 12
         tts.setPitch(pitch)
-        tts.setSpeechRate(rate)
+        tts.setSpeechRate(decision.speechRate)
 
-        val utteranceId = if (shouldPauseForExtendedAd) {
-            pausedByExtendedAd = true
+        val utteranceId = if (decision.shouldPauseVideo) {
             mainHandler.post { onRequestVideoPause() }
+            scheduleExtendedAdWatchdog(decision.estimatedDurationSec)
             "ext_ad_$index"
         } else {
             "seg_$index"
         }
-        // Si ya está hablando una AD en curso y llega otro segmento muy pegado, encolar en vez de cortar la frase
         val queueMode = if (ttsSpeakingNow && !isAd) TextToSpeech.QUEUE_ADD else TextToSpeech.QUEUE_FLUSH
-        tts.speak(text, queueMode, null, utteranceId)
+        val speakRes = runCatching { tts.speak(text, queueMode, null, utteranceId) }.getOrDefault(TextToSpeech.ERROR)
+        if (speakRes == TextToSpeech.ERROR && decision.shouldPauseVideo) {
+            cancelExtendedAdWatchdog()
+            if (extendedCoordinator.onTtsErrorOrTimeout()) {
+                mainHandler.post { onRequestVideoResume() }
+            }
+        }
     }
 
     private fun stopDeviceTts() {
-        pausedByExtendedAd = false
+        cancelExtendedAdWatchdog()
+        extendedCoordinator.onTtsErrorOrTimeout()
         deviceTts?.stop()
         ttsSpeakingNow = false
-        updateDucking(lastEffectiveSec)
+        updateDucking(extendedCoordinator.lastEffectiveSec)
     }
 
     private fun updateDucking(currentSec: Double) {
@@ -643,7 +870,9 @@ class OverlaySyncController(
     }
 
     fun release() {
-        pausedByExtendedAd = false
+        cancelExtendedAdWatchdog()
+        extendedCoordinator.reset()
+        abandonAudioFocus()
         deviceTts?.stop()
         deviceTts?.shutdown()
         deviceTts = null

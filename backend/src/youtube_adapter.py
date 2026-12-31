@@ -602,6 +602,7 @@ def _build_block_prompt(
     prior_characters: list[str],
     general_video: bool,
     character_voice_map: dict[str, str] | None = None,
+    extended_ad: bool = False,
 ) -> str:
     m_start, s_start = divmod(block_start_sec, 60)
     m_end, s_end = divmod(block_end_sec, 60)
@@ -642,10 +643,27 @@ def _build_block_prompt(
             f"- Personajes identificados: {', '.join(char_entries)}\n"
         )
 
+    ad_modality_block = ""
+    if mode in ("ad", "both"):
+        if extended_ad:
+            ad_modality_block = (
+                "\nMODALIDAD DE AUDIODESCRIPCIÓN SOLICITADA: EXTENDIDA (extended_ad=true).\n"
+                "- Prioriza conservar TODAS las descripciones visuales importantes.\n"
+                "- NO elimines ni descartes descripciones relevantes solo porque coincidan con diálogos o falte una pausa silenciosa.\n"
+                "- Conserva las descripciones que requieran pausa automática del video en el reproductor.\n"
+            )
+        else:
+            ad_modality_block = (
+                "\nMODALIDAD DE AUDIODESCRIPCIÓN SOLICITADA: NORMAL (extended_ad=false).\n"
+                "- Prioriza descripciones concisas integradas en pausas o espacios disponibles (is_silent_gap=true).\n"
+                "- Evita superposiciones con diálogos importantes manteniendo una narración sincronizada y natural.\n"
+            )
+
     style = "video general / documental / entretenimiento" if general_video else "anime / ficción"
     return (
         f"Analiza este fragmento de YouTube ({range_label}, estilo {style}) para accesibilidad visual en español mexicano (es-MX).\n"
         f"{mode_instructions}\n"
+        f"{ad_modality_block}"
         "REGLAS ESTRICTAS:\n"
         f"- Escribe start_time y end_time EXCLUSIVAMENTE en formato texto MM:SS.s (ejemplo: '{m_start:02d}:12.5').\n"
         "- NUNCA escribas números decimales sin dos puntos.\n"
@@ -830,6 +848,7 @@ def analyze_youtube_direct_url(
     chunk_sec: int = DEFAULT_CHUNK_SECONDS,
     fps: float = DEFAULT_DIRECT_FPS,
     general_video: bool = True,
+    extended_ad: bool = False,
     max_retries: int = DEFAULT_MAX_RETRIES,
     work_dir: Path | None = None,
     duration_override_sec: float | None = None,
@@ -902,6 +921,7 @@ def analyze_youtube_direct_url(
                 prior_characters=known_characters,
                 general_video=general_video,
                 character_voice_map=character_voice_map,
+                extended_ad=extended_ad,
             )
             block_resp, last_model_used = _call_gemini_for_block(
                 client=client,

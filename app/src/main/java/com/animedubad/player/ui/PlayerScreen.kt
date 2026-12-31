@@ -1,11 +1,15 @@
 package com.animedubad.player.ui
 
+import android.app.Activity
 import android.content.Intent
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.Uri
 import android.os.SystemClock
+import android.view.WindowManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -39,6 +43,7 @@ import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
@@ -76,9 +81,11 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -88,7 +95,9 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import com.animedubad.player.data.ExtendedAdPlaybackPolicy
 import com.animedubad.player.data.InstalledOverlayPackage
+import com.animedubad.player.player.AudioPlaybackService
 import com.animedubad.player.player.BackgroundAudioMode
 import com.animedubad.player.player.OverlaySyncController
 import com.animedubad.player.ui.theme.BgDeepNight
@@ -105,6 +114,20 @@ import com.pierfrancescosoffritti.androidyoutubeplayer.core.player.listeners.Abs
 import com.pierfrancescosoffritti.androidyoutubeplayer.core.player.options.IFramePlayerOptions
 import com.pierfrancescosoffritti.androidyoutubeplayer.core.player.views.YouTubePlayerView
 import kotlinx.coroutines.delay
+
+/**
+ * Política de pantalla encendida:
+ * - Solo mantiene la pantalla activa mientras se reproduce video visible en primer plano.
+ * - Libera la pantalla al pausar, en modo Solo Audio / AD, al salir del reproductor o en segundo plano.
+ */
+object ScreenAwakePolicy {
+    fun shouldKeepScreenOn(
+        hasVisibleVideo: Boolean,
+        isPlaying: Boolean,
+        isAudioOnlyMode: Boolean,
+        isAppInForeground: Boolean,
+    ): Boolean = hasVisibleVideo && isPlaying && !isAudioOnlyMode && isAppInForeground
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -137,7 +160,8 @@ fun PlayerScreen(
     var ytPlayerRef by remember { mutableStateOf<YouTubePlayer?>(null) }
     var ytPlayerError by remember { mutableStateOf<String?>(null) }
     var localPlayerError by remember { mutableStateOf<String?>(null) }
-    var manualAudioOnlyMode by remember { mutableStateOf(false) }
+    var manualAudioOnlyMode by remember { mutableStateOf(youtubeVideoId == null && localVideoUri == null) }
+    var isAppInForeground by remember { mutableStateOf(true) }
     var isPlaying by remember { mutableStateOf(false) }
     var currentSecond by remember { mutableFloatStateOf(initialPositionSec) }
     var extendedAdEnabled by remember { mutableStateOf(initialExtendedAd) }
@@ -311,6 +335,15 @@ fun PlayerScreen(
         }
     }
 
+    fun restartFromBeginning() {
+        resumeBanner = null
+        syncController.restartFromBeginning()
+        seekToSecond(0f)
+        if (!isPlaying) {
+            togglePlayPause()
+        }
+    }
+
     // Mejora 3: MediaSession nativa para audífonos Bluetooth y controles de pantalla de bloqueo
     val mediaSession = remember {
         MediaSession(context, "AudioDubAD_PlayerSession").apply {
@@ -384,9 +417,83 @@ fun PlayerScreen(
         }
     }
 
+    val hasVisibleVideo = (youtubeVideoId != null || localVideoUri != null) && !manualAudioOnlyMode
+    val keepScreenOn = ScreenAwakePolicy.shouldKeepScreenOn(
+        hasVisibleVideo = hasVisibleVideo,
+        isPlaying = isPlaying,
+        isAudioOnlyMode = manualAudioOnlyMode,
+        isAppInForeground = isAppInForeground,
+    )
+
+    // Mantener pantalla encendida SOLO mientras se reproduce video en primer plano (sin WakeLock permanente)
+    DisposableEffect(keepScreenOn) {
+        val window = (context as? Activity)?.window
+        if (keepScreenOn) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    // Ciclo de vida: en video pausa al pasar a segundo plano; en Solo Audio / AD continúa con pantalla apagada
+    DisposableEffect(lifecycleOwner, manualAudioOnlyMode, localVideoPlayer, ytPlayerRef) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> {
+                    isAppInForeground = true
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    isAppInForeground = false
+                    if (!manualAudioOnlyMode && isPlaying) {
+                        ytPlayerRef?.pause()
+                        localVideoPlayer?.pause()
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    // Solicitar AudioFocus al reproducir y vincular servicio en primer plano solo para Solo Audio / AD
+    LaunchedEffect(manualAudioOnlyMode, isPlaying, overlayPackage, youtubeVideoId) {
+        val titleText = overlayPackage?.manifest?.title ?: (youtubeVideoId ?: "Sonora AD")
+        if (isPlaying) {
+            syncController.requestAudioFocusForPlayback()
+        }
+        if (manualAudioOnlyMode && isPlaying) {
+            AudioPlaybackService.activeMediaToken = mediaSession.sessionToken
+            AudioPlaybackService.onTogglePlayPause = { togglePlayPause() }
+            AudioPlaybackService.onRewind10 = { seekToSecond(currentSecond - 10f) }
+            AudioPlaybackService.onForward10 = { seekToSecond(currentSecond + 10f) }
+            AudioPlaybackService.onStopPlayback = {
+                isPlaying = false
+                syncController.onVideoStateChanged(false)
+                syncController.abandonAudioFocus()
+            }
+            AudioPlaybackService.startOrUpdate(context, titleText, isPlaying = true)
+        } else if (manualAudioOnlyMode && !isPlaying) {
+            AudioPlaybackService.stop(context)
+        } else {
+            AudioPlaybackService.stop(context)
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             onSavePosition(currentSecond)
+            AudioPlaybackService.onTogglePlayPause = null
+            AudioPlaybackService.onRewind10 = null
+            AudioPlaybackService.onForward10 = null
+            AudioPlaybackService.onStopPlayback = null
+            AudioPlaybackService.activeMediaToken = null
+            AudioPlaybackService.stop(context)
             mediaSession.isActive = false
             mediaSession.release()
             syncController.release()
@@ -722,10 +829,7 @@ fun PlayerScreen(
                             ),
                             modifier = Modifier
                                 .weight(1.5f)
-                                .height(52.dp)
-                                .semantics {
-                                    contentDescription = if (isPlaying) "Pausar reproducción" else "Reproducir video y audio"
-                                },
+                                .height(52.dp),
                         ) {
                             Icon(
                                 if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
@@ -747,6 +851,19 @@ fun PlayerScreen(
                         ) {
                             Icon(Icons.Default.Forward10, contentDescription = null)
                         }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { restartFromBeginning() },
+                        shape = RoundedCornerShape(22.dp),
+                        border = BorderStroke(1.dp, BorderSubtle),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp),
+                    ) {
+                        Icon(Icons.Default.Replay, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Iniciar desde el principio", color = TextPrimary)
                     }
                 }
 
@@ -852,8 +969,7 @@ fun PlayerScreen(
                                 border = BorderStroke(1.dp, BorderSubtle),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(46.dp)
-                                    .semantics { contentDescription = "Escuchar resumen del video con voz del teléfono" },
+                                    .height(46.dp),
                             ) {
                                 Icon(Icons.Default.RecordVoiceOver, contentDescription = null)
                                 Spacer(Modifier.width(8.dp))
@@ -873,6 +989,13 @@ fun PlayerScreen(
                         onToggle = { syncExpanded = !syncExpanded },
                     ) {
                         // Interruptor accesible de Modo AD Extendida (un solo foco TalkBack, sin acciones duplicadas)
+                        val normalOmittedCount = remember(segments, selectedTrack) {
+                            ExtendedAdPlaybackPolicy.selectPlayableSegments(
+                                originalSegments = segments,
+                                trackKey = selectedTrack,
+                                extendedAdEnabled = false,
+                            ).omittedAdCount
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -890,12 +1013,12 @@ fun PlayerScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Modo AD Extendida",
+                                    text = "Audiodescripción extendida",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = TextPrimary,
                                 )
                                 Text(
-                                    text = "Pausa el video en descripciones largas y lo reanuda al terminar",
+                                    text = "Pausa el video cuando una descripción es larga para narrar todos los detalles sin cortar",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = TextSecondary,
                                 )
@@ -905,6 +1028,29 @@ fun PlayerScreen(
                                 checked = extendedAdEnabled,
                                 onCheckedChange = null,
                             )
+                        }
+                        if (!extendedAdEnabled && segments.any { it.type == "ad" }) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = SurfaceCardElevated,
+                                border = BorderStroke(1.dp, BorderSubtle),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .semantics { liveRegion = LiveRegionMode.Polite },
+                            ) {
+                                Text(
+                                    text = buildString {
+                                        append("Modo AD normal activo: algunas descripciones largas o que coinciden con diálogos pueden omitirse")
+                                        if (normalOmittedCount > 0) {
+                                            append(" ($normalOmittedCount en este contenido)")
+                                        }
+                                        append(". Tus segmentos siguen guardados y puedes activar AD extendida en cualquier momento sin volver a procesar.")
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary,
+                                    modifier = Modifier.padding(10.dp),
+                                )
+                            }
                         }
 
                         Spacer(Modifier.height(10.dp))
@@ -929,7 +1075,10 @@ fun PlayerScreen(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(46.dp)
-                                    .semantics { contentDescription = "Atrasar audio 100 milisegundos" },
+                                    .clearAndSetSemantics {
+                                        role = Role.Button
+                                        contentDescription = "Atrasar audio 100 milisegundos"
+                                    },
                             ) {
                                 Text("-100 ms")
                             }
@@ -943,7 +1092,10 @@ fun PlayerScreen(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(46.dp)
-                                    .semantics { contentDescription = "Reiniciar sincronización a 0 milisegundos" },
+                                    .clearAndSetSemantics {
+                                        role = Role.Button
+                                        contentDescription = "Reiniciar sincronización a 0 milisegundos"
+                                    },
                             ) {
                                 Text("0 ms")
                             }
@@ -957,7 +1109,10 @@ fun PlayerScreen(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(46.dp)
-                                    .semantics { contentDescription = "Adelantar audio 100 milisegundos" },
+                                    .clearAndSetSemantics {
+                                        role = Role.Button
+                                        contentDescription = "Adelantar audio 100 milisegundos"
+                                    },
                             ) {
                                 Text("+100 ms")
                             }
@@ -1016,10 +1171,7 @@ fun PlayerScreen(
                                     border = BorderStroke(1.dp, BorderSubtle),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(48.dp)
-                                        .semantics {
-                                            contentDescription = "Copiar todo el guion de audiodescripción y doblaje sin minutos y con etiquetas de quien habla"
-                                        },
+                                        .height(48.dp),
                                 ) {
                                     Icon(Icons.Default.ContentCopy, contentDescription = null)
                                     Spacer(Modifier.width(8.dp))
@@ -1045,7 +1197,8 @@ fun PlayerScreen(
                                         border = BorderStroke(1.dp, BorderSubtle),
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .semantics {
+                                            .clearAndSetSemantics {
+                                                role = Role.Button
                                                 contentDescription = "Saltar al minuto $timeLabel. $roleLabel: ${seg.text}"
                                             },
                                     ) {
@@ -1095,7 +1248,8 @@ private fun CollapsibleSectionCard(
                     .fillMaxWidth()
                     .clickable(onClick = onToggle)
                     .padding(14.dp)
-                    .semantics {
+                    .clearAndSetSemantics {
+                        role = Role.Button
                         contentDescription = "$title. $subtitle. " +
                             if (expanded) "Expandido, tocar para contraer" else "Contraído, tocar para expandir"
                     },

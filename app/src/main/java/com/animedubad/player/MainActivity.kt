@@ -41,6 +41,9 @@ import com.animedubad.player.data.AppUpdateChecker
 import com.animedubad.player.data.AppUpdateInfo
 import com.animedubad.player.data.BackendClient
 import com.animedubad.player.data.CatalogItem
+import com.animedubad.player.data.ExistingContentDetector
+import com.animedubad.player.data.ExistingContentMatch
+import com.animedubad.player.data.ExistingMatchKind
 import com.animedubad.player.data.InstalledOverlayPackage
 import com.animedubad.player.data.LocalVideoAccessStatus
 import com.animedubad.player.data.LocalVideoCheckResult
@@ -121,6 +124,9 @@ class MainActivity : ComponentActivity() {
                 val scope = rememberCoroutineScope()
                 var packages by remember { mutableStateOf(repository.listInstalledPackages()) }
                 var catalogItems by remember { mutableStateOf<List<CatalogItem>>(emptyList()) }
+                var catalogOffset by remember { mutableIntStateOf(0) }
+                var hasMoreCatalog by remember { mutableStateOf(false) }
+                var downloadingVideoId by remember { mutableStateOf<String?>(null) }
                 var isLoadingServer by remember { mutableStateOf(false) }
                 var statusMessage by remember { mutableStateOf<String?>(null) }
                 var selectedLocalVideoUri by remember { mutableStateOf<Uri?>(null) }
@@ -147,6 +153,8 @@ class MainActivity : ComponentActivity() {
                 var pendingRecoveryPackage by remember { mutableStateOf<Pair<InstalledOverlayPackage, LocalVideoCheckResult>?>(null) }
                 var pendingRelinkTarget by remember { mutableStateOf<InstalledOverlayPackage?>(null) }
                 var pendingRelinkConfirmation by remember { mutableStateOf<Pair<InstalledOverlayPackage, RelinkValidationResult>?>(null) }
+                var pendingExistingYouTube by remember { mutableStateOf<Triple<String, String, ExistingContentMatch>?>(null) }
+                var pendingExistingLocal by remember { mutableStateOf<Triple<Uri, Pair<String, String>, ExistingContentMatch>?>(null) }
 
                 // Verificar actualizaciones estilo Nuvio (GitHub Releases) al abrir la app
                 LaunchedEffect(Unit) {
@@ -184,22 +192,91 @@ class MainActivity : ComponentActivity() {
                     screen = ScreenState.LoadingYouTube(youtubeVideoId = newVideoId, mode = "both")
                 }
 
-                fun refreshCatalogFromServer() {
+                val catalogPageSize = 30
+
+                fun refreshCatalogFromServer(reset: Boolean = true) {
                     scope.launch {
                         isLoadingServer = true
-                        statusMessage = "Consultando biblioteca comunitaria..."
-                        val res = backendClient.fetchCatalog(serverUrl)
+                        val reqOffset = if (reset) 0 else catalogOffset
+                        if (reset) {
+                            statusMessage = "Consultando biblioteca comunitaria..."
+                        }
+                        val res = backendClient.fetchCatalog(
+                            baseUrl = serverUrl,
+                            limit = catalogPageSize,
+                            offset = reqOffset,
+                        )
                         res.onSuccess { items ->
-                            catalogItems = items
-                            statusMessage = if (items.isEmpty()) {
+                            if (reset) {
+                                catalogItems = items
+                                catalogOffset = items.size
+                            } else {
+                                val existingIds = catalogItems.map { it.videoId }.toHashSet()
+                                val merged = catalogItems + items.filter { it.videoId !in existingIds }
+                                catalogItems = merged
+                                catalogOffset = reqOffset + items.size
+                            }
+                            hasMoreCatalog = items.size >= catalogPageSize
+                            statusMessage = if (catalogItems.isEmpty()) {
                                 "Conectado al servidor (sin pistas comunitarias aún)."
                             } else {
-                                "Biblioteca actualizada: ${items.size} pista(s) disponibles."
+                                "Biblioteca actualizada: ${catalogItems.size} elemento(s) disponibles."
                             }
                         }.onFailure { err ->
-                            statusMessage = "No se pudo conectar a $serverUrl: ${err.message}"
+                            statusMessage = "No se pudo consultar la biblioteca: ${BackendClient.formatNetworkError(err)}"
                         }
                         isLoadingServer = false
+                    }
+                }
+
+                fun downloadCatalogTextScript(item: CatalogItem) {
+                    if (downloadingVideoId != null) return
+                    scope.launch {
+                        downloadingVideoId = item.videoId
+                        statusMessage = "Descargando guion ligero de '${item.title}'..."
+                        val res = backendClient.downloadTextScriptPackage(serverUrl, item.videoId)
+                        res.onSuccess { downloaded ->
+                            packages = repository.listInstalledPackages()
+                            statusMessage = "Guion '${downloaded.manifest.title}' descargado en el dispositivo. Tócalo para ver detalles y reproducir."
+                        }.onFailure { err ->
+                            val userMsg = (err as? UserFacingNetworkException)?.userMessage
+                                ?: BackendClient.formatNetworkError(err)
+                            val techMsg = (err as? UserFacingNetworkException)?.technicalDetail
+                                ?: (err.message ?: err.toString())
+                            statusMessage = "No se pudo descargar el guion: $userMsg"
+                            lastErrorLog = techMsg
+                            repository.saveLastErrorLog(techMsg)
+                        }
+                        downloadingVideoId = null
+                    }
+                }
+
+                fun openInstalledPackageSafely(pkg: InstalledOverlayPackage) {
+                    if (pkg.manifest.sourceType == "youtube") {
+                        screen = ScreenState.Player(
+                            youtubeVideoId = pkg.manifest.videoId,
+                            overlayPackage = pkg,
+                            preferredMode = pkg.manifest.mode,
+                        )
+                    } else if (pkg.manifest.sourceType == "local") {
+                        val check = repository.checkLocalVideoAccess(pkg)
+                        if (check.status == LocalVideoAccessStatus.OK && check.uri != null) {
+                            screen = ScreenState.Player(
+                                localVideoUri = check.uri,
+                                overlayPackage = pkg,
+                                preferredMode = pkg.manifest.mode,
+                            )
+                        } else {
+                            pendingRecoveryPackage = pkg to check
+                        }
+                    } else {
+                        // Guion comunitario de película/serie (reproducción TTS local)
+                        screen = ScreenState.Player(
+                            youtubeVideoId = null,
+                            localVideoUri = null,
+                            overlayPackage = pkg,
+                            preferredMode = pkg.manifest.mode,
+                        )
                     }
                 }
 
@@ -302,17 +379,19 @@ class MainActivity : ComponentActivity() {
                         initialMaleVoice = maleVoice,
                         initialFemaleVoice = femaleVoice,
                         initialExtraVoice = extraVoice,
+                        initialExtendedAd = extendedAd,
                         initialApiKey = apiKey,
                         initialDailyTokenLimit = dailyTokenLimit,
                         onSkip = {
                             repository.saveOnboardingCompleted(true)
                             screen = ScreenState.Home
                         },
-                        onComplete = { newAd, newMale, newFemale, newExtra, newKey, newLimit ->
+                        onComplete = { newAd, newMale, newFemale, newExtra, newExtendedAd, newKey, newLimit ->
                             repository.saveAdVoiceName(newAd)
                             repository.saveMaleVoiceName(newMale)
                             repository.saveFemaleVoiceName(newFemale)
                             repository.saveExtraVoiceName(newExtra)
+                            repository.saveExtendedAdEnabled(newExtendedAd)
                             repository.saveFreeGeminiApiKey(newKey)
                             repository.saveDailyTokenLimit(newLimit)
                             repository.saveOnboardingCompleted(true)
@@ -320,6 +399,7 @@ class MainActivity : ComponentActivity() {
                             maleVoice = newMale
                             femaleVoice = newFemale
                             extraVoice = newExtra
+                            extendedAd = newExtendedAd
                             apiKey = newKey
                             dailyTokenLimit = newLimit
                             statusMessage = "Configuración inicial de Sonora AD guardada."
@@ -329,6 +409,10 @@ class MainActivity : ComponentActivity() {
 
                     ScreenState.Home -> HomeScreen(
                         packages = packages,
+                        catalogItems = catalogItems,
+                        isLoadingCatalog = isLoadingServer,
+                        hasMoreCatalog = hasMoreCatalog,
+                        downloadingVideoId = downloadingVideoId,
                         selectedLocalVideoUri = selectedLocalVideoUri,
                         selectedLocalVideoName = selectedLocalVideoName,
                         statusMessage = statusMessage,
@@ -349,52 +433,56 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onProcessYouTube = { videoId, mode ->
-                            loadingPercent = 0
-                            loadingMessage = "Preparando enlace..."
-                            loadingLiveSummary = ""
-                            loadingError = null
-                            screen = ScreenState.LoadingYouTube(youtubeVideoId = videoId, mode = mode)
+                            val existingMatch = ExistingContentDetector.detectForYouTubeOrCatalog(
+                                videoId = videoId,
+                                installedPackages = packages,
+                            )
+                            if (existingMatch.kind != ExistingMatchKind.NONE && existingMatch.matchedPackage != null) {
+                                pendingExistingYouTube = Triple(videoId, mode, existingMatch)
+                            } else {
+                                loadingPercent = 0
+                                loadingMessage = "Preparando enlace..."
+                                loadingLiveSummary = ""
+                                loadingError = null
+                                screen = ScreenState.LoadingYouTube(youtubeVideoId = videoId, mode = mode)
+                            }
                         },
                         onPickLocalVideo = { pickLocalVideoLauncher.launch(arrayOf("video/*")) },
                         onProcessLocalVideo = { videoUri, displayName, mode ->
-                            loadingPercent = 0
-                            loadingMessage = "Preparando video local..."
-                            loadingLiveSummary = ""
-                            loadingError = null
-                            screen = ScreenState.LoadingLocal(
-                                localVideoUri = videoUri,
-                                displayName = displayName,
-                                mode = mode,
+                            val candidate = repository.inspectLocalVideoMetadata(
+                                uri = videoUri,
+                                displayNameFallback = displayName,
+                                hasPersistablePermission = selectedLocalHasPersistablePerm,
                             )
+                            val localPairs = packages
+                                .filter { it.manifest.sourceType == "local" }
+                                .map { it to repository.loadLocalVideoLink(it.directory) }
+                            val existingMatch = ExistingContentDetector.detectForLocalVideo(
+                                candidate = candidate,
+                                installedLocalPairs = localPairs,
+                            )
+                            if (existingMatch.kind != ExistingMatchKind.NONE && existingMatch.matchedPackage != null) {
+                                pendingExistingLocal = Triple(videoUri, displayName to mode, existingMatch)
+                            } else {
+                                loadingPercent = 0
+                                loadingMessage = "Preparando video local..."
+                                loadingLiveSummary = ""
+                                loadingError = null
+                                screen = ScreenState.LoadingLocal(
+                                    localVideoUri = videoUri,
+                                    displayName = displayName,
+                                    mode = mode,
+                                )
+                            }
                         },
                         onPlayLocalVideoDirect = { videoUri ->
                             screen = ScreenState.Player(localVideoUri = videoUri)
                         },
                         onImportOverlayFolder = { importFolderLauncher.launch(null) },
-                        onOpenSearch = { query ->
-                            refreshCatalogFromServer()
-                            screen = ScreenState.Search(initialQuery = query)
-                        },
-                        onOpenPackage = { pkg ->
-                            if (pkg.manifest.sourceType == "youtube") {
-                                screen = ScreenState.Player(
-                                    youtubeVideoId = pkg.manifest.videoId,
-                                    overlayPackage = pkg,
-                                    preferredMode = pkg.manifest.mode,
-                                )
-                            } else {
-                                val check = repository.checkLocalVideoAccess(pkg)
-                                if (check.status == LocalVideoAccessStatus.OK && check.uri != null) {
-                                    screen = ScreenState.Player(
-                                        localVideoUri = check.uri,
-                                        overlayPackage = pkg,
-                                        preferredMode = pkg.manifest.mode,
-                                    )
-                                } else {
-                                    pendingRecoveryPackage = pkg to check
-                                }
-                            }
-                        },
+                        onRefreshCatalog = { refreshCatalogFromServer(reset = true) },
+                        onLoadMoreCatalog = { refreshCatalogFromServer(reset = false) },
+                        onDownloadCatalogScript = { item -> downloadCatalogTextScript(item) },
+                        onOpenPackage = { pkg -> openInstalledPackageSafely(pkg) },
                         onDeletePackage = { pkg ->
                             repository.deletePackage(pkg)
                             packages = repository.listInstalledPackages()
@@ -669,13 +757,12 @@ class MainActivity : ComponentActivity() {
                             femaleVoiceName = femaleVoice,
                             extraVoiceName = extraVoice,
                             ttsBaseSpeed = ttsSpeed,
-                            initialExtendedAd = extendedAd,
+                            initialExtendedAd = repository.isPackageExtendedAdEnabled(posKey),
                             isFetchingFromServer = isLoadingServer,
                             serverProgressMessage = null,
                             onSavePosition = { sec -> repository.savePositionSec(posKey, sec) },
                             onToggleExtendedAd = { enabled ->
-                                extendedAd = enabled
-                                repository.saveExtendedAdEnabled(enabled)
+                                repository.savePackageExtendedAdEnabled(posKey, enabled)
                             },
                             onBack = { screen = ScreenState.Home },
                             onAttachOverlayFolder = { importFolderLauncher.launch(null) },
@@ -695,6 +782,122 @@ class MainActivity : ComponentActivity() {
                             },
                         )
                     }
+                }
+
+                // Diálogo de confirmación cuando un enlace de YouTube ya tiene AD/Doblaje descargado
+                pendingExistingYouTube?.let { (videoId, requestedMode, match) ->
+                    val matchedPkg = match.matchedPackage
+                    AlertDialog(
+                        onDismissRequest = { pendingExistingYouTube = null },
+                        title = {
+                            Text(
+                                text = "Contenido ya disponible",
+                                modifier = Modifier.semantics { heading() },
+                            )
+                        },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(text = match.messageEs)
+                                if (matchedPkg != null) {
+                                    Text(text = "Título: ${matchedPkg.manifest.title}")
+                                    if (matchedPkg.manifest.summary.isNotBlank()) {
+                                        Text(text = matchedPkg.manifest.summary.take(180))
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        pendingExistingYouTube = null
+                                        loadingPercent = 0
+                                        loadingMessage = "Preparando enlace..."
+                                        loadingLiveSummary = ""
+                                        loadingError = null
+                                        screen = ScreenState.LoadingYouTube(youtubeVideoId = videoId, mode = requestedMode)
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text("Procesar de todos modos")
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            if (matchedPkg != null) {
+                                Button(
+                                    onClick = {
+                                        pendingExistingYouTube = null
+                                        openInstalledPackageSafely(matchedPkg)
+                                    },
+                                ) {
+                                    Text("Reproducir")
+                                }
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { pendingExistingYouTube = null }) {
+                                Text("Cancelar")
+                            }
+                        },
+                    )
+                }
+
+                // Diálogo de confirmación cuando un video local ya tiene AD/Doblaje descargado
+                pendingExistingLocal?.let { (videoUri, nameAndMode, match) ->
+                    val (displayName, requestedMode) = nameAndMode
+                    val matchedPkg = match.matchedPackage
+                    AlertDialog(
+                        onDismissRequest = { pendingExistingLocal = null },
+                        title = {
+                            Text(
+                                text = "Contenido local ya disponible",
+                                modifier = Modifier.semantics { heading() },
+                            )
+                        },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(text = match.messageEs)
+                                if (matchedPkg != null) {
+                                    Text(text = "Paquete guardado: ${matchedPkg.manifest.title}")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        pendingExistingLocal = null
+                                        loadingPercent = 0
+                                        loadingMessage = "Preparando video local..."
+                                        loadingLiveSummary = ""
+                                        loadingError = null
+                                        screen = ScreenState.LoadingLocal(
+                                            localVideoUri = videoUri,
+                                            displayName = displayName,
+                                            mode = requestedMode,
+                                        )
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text("Procesar nuevamente")
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            if (matchedPkg != null) {
+                                Button(
+                                    onClick = {
+                                        pendingExistingLocal = null
+                                        screen = ScreenState.Player(
+                                            localVideoUri = videoUri,
+                                            overlayPackage = matchedPkg,
+                                            preferredMode = matchedPkg.manifest.mode,
+                                        )
+                                    },
+                                ) {
+                                    Text("Reproducir")
+                                }
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { pendingExistingLocal = null }) {
+                                Text("Cancelar")
+                            }
+                        },
+                    )
                 }
 
                 // Diálogo accesible de recuperación cuando falta el video local antes de reproducir

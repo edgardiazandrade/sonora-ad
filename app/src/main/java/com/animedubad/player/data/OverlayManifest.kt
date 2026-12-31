@@ -58,6 +58,11 @@ data class OverlayManifest(
     @SerialName("ducking_by_track") val duckingByTrack: Map<String, List<DuckingRegion>> = emptyMap(),
     val segments: List<ScriptSegment> = emptyList(),
     @SerialName("created_at") val createdAt: String? = null,
+    @SerialName("media_type") val mediaType: String? = null,
+    val season: Int? = null,
+    val episode: Int? = null,
+    val year: Int? = null,
+    val edition: String? = null,
 ) {
     fun duckingForTrack(trackKey: String): List<DuckingRegion> {
         return duckingByTrack[trackKey] ?: duckingRegions
@@ -228,16 +233,20 @@ class OverlayRepository(private val context: Context) {
         get() = context.getSharedPreferences("audiodub_free_api_prefs", Context.MODE_PRIVATE)
 
     fun listInstalledPackages(): List<InstalledOverlayPackage> {
-        val dirs = overlaysRoot.listFiles()?.filter { it.isDirectory } ?: return emptyList()
-        return dirs.mapNotNull { dir ->
-            val manifestFile = File(dir, "manifest.json")
-            if (!manifestFile.exists()) return@mapNotNull null
-            runCatching {
-                val manifest = json.decodeFromString<OverlayManifest>(manifestFile.readText())
-                val size = dir.listFiles()?.sumOf { it.length() } ?: 0L
-                InstalledOverlayPackage(manifest, dir, size)
-            }.getOrNull()
-        }.sortedByDescending { it.manifest.createdAt ?: "" }
+        return TextScriptPackageStore.loadPersistedPackages(overlaysRoot)
+    }
+
+    fun saveDownloadedTextScript(
+        rawManifestJson: String,
+        expectedVideoId: String? = null,
+        overwriteExisting: Boolean = false,
+    ): TextScriptPackageStore.SaveResult {
+        return TextScriptPackageStore.saveTextScriptAtomically(
+            overlaysRoot = overlaysRoot,
+            rawManifestJson = rawManifestJson,
+            expectedVideoId = expectedVideoId,
+            overwriteExisting = overwriteExisting,
+        )
     }
 
     fun findByVideoId(videoId: String): InstalledOverlayPackage? {
@@ -422,10 +431,24 @@ class OverlayRepository(private val context: Context) {
         prefs.edit().putBoolean("auto_read_summary_on_load", enabled).apply()
     }
 
-    // Mejora 1: Modo AD Extendida (pausa automática en descripciones largas)
+    // Mejora 1: Modo AD Extendida (preferencia global + preferencia por paquete sin afectar otros)
     fun isExtendedAdEnabled(): Boolean = prefs.getBoolean("extended_ad_enabled", false)
     fun saveExtendedAdEnabled(enabled: Boolean) {
         prefs.edit().putBoolean("extended_ad_enabled", enabled).apply()
+    }
+
+    fun isPackageExtendedAdEnabled(videoId: String): Boolean {
+        val key = "pkg_extended_ad_${videoId.trim()}"
+        return if (videoId.isNotBlank() && prefs.contains(key)) {
+            prefs.getBoolean(key, isExtendedAdEnabled())
+        } else {
+            isExtendedAdEnabled()
+        }
+    }
+
+    fun savePackageExtendedAdEnabled(videoId: String, enabled: Boolean) {
+        if (videoId.isBlank()) return
+        prefs.edit().putBoolean("pkg_extended_ad_${videoId.trim()}", enabled).apply()
     }
 
     // Mejora 4: Recordar última posición reproducida ("Continuar viendo")

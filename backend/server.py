@@ -25,6 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from src.catalog_store import get_public_catalog, publish_youtube_catalog_entry
 from src.cloud_cache import restore_manifest_from_r2, sync_manifest_to_r2
 from src.gemini_quota import (
     GeminiQuotaLimitError,
@@ -263,6 +264,7 @@ class CreateJobRequest(BaseModel):
     mode: Literal["dub", "ad", "both"] = "both"
     tts_provider: Literal["device", "auto", "edge", "google", "azure"] = "device"
     general: bool = True
+    extended_ad: bool = False
     daily_token_limit: int | None = Field(
         default=None,
         description="Tope diario de tokens configurado por el usuario en Android.",
@@ -426,6 +428,8 @@ def _run_overlay_job(
             cmd.extend(["--source-url", req.url.strip()])
         if req.general:
             cmd.append("--general")
+        if req.extended_ad:
+            cmd.append("--extended-ad")
 
         proc = subprocess.Popen(
             cmd,
@@ -527,7 +531,13 @@ def _run_overlay_job(
             return
 
         if not is_local:
-            sync_manifest_to_r2(video_id, target_cache_dir / "manifest.json")
+            published_ok = publish_youtube_catalog_entry(
+                video_id,
+                target_cache_dir / "manifest.json",
+                pkg_dir=target_cache_dir,
+            )
+            if not published_ok:
+                print(f"[Catalog] Aviso: paquete {video_id} disponible localmente pero pendiente de sincronización en R2.")
 
         _update_job(
             job_id,
@@ -622,31 +632,14 @@ def health() -> dict[str, Any]:
 
 
 @app.get("/catalog")
-def list_catalog(request: Request) -> dict[str, Any]:
+def list_catalog(
+    request: Request,
+    limit: int | None = None,
+    offset: int = 0,
+) -> dict[str, Any]:
     client_ip = _get_client_ip(request)
     _enforce_rate_limit(client_ip, "ip:catalog", _env_int("SONORA_IP_CATALOG_LIMIT_PER_MIN", 60, 10, 600))
-    items: list[dict[str, Any]] = []
-    for pkg_dir in sorted(CACHE_ROOT.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-        if not pkg_dir.is_dir() or pkg_dir.name.startswith("local_"):
-            continue
-        manifest = _read_manifest(pkg_dir)
-        if not manifest or manifest.get("source_type") == "local":
-            continue
-        total_bytes = sum(f.stat().st_size for f in pkg_dir.iterdir() if f.is_file())
-        items.append(
-            {
-                "video_id": manifest.get("video_id", pkg_dir.name),
-                "title": manifest.get("title", pkg_dir.name),
-                "summary": manifest.get("summary", ""),
-                "source_type": manifest.get("source_type", "youtube"),
-                "duration_sec": manifest.get("duration_sec", 0.0),
-                "mode": manifest.get("mode", "both"),
-                "tracks": list((manifest.get("tracks") or {}).keys()),
-                "total_size_bytes": total_bytes,
-                "created_at": manifest.get("created_at"),
-            }
-        )
-    return {"count": len(items), "items": items}
+    return get_public_catalog(CACHE_ROOT, limit=limit, offset=offset)
 
 
 def _authorize_package_access(
@@ -842,6 +835,7 @@ async def create_local_upload_job(
     request: Request,
     filename: str = "video_local.mp4",
     mode: Literal["dub", "ad", "both"] = "both",
+    extended_ad: bool = False,
     x_client_id: str | None = Header(default=None),
     authorization: str | None = Header(default=None),
     x_gemini_api_key: str | None = Header(default=None),
@@ -954,6 +948,7 @@ async def create_local_upload_job(
         mode=mode,
         tts_provider="device",
         general=True,
+        extended_ad=extended_ad,
         daily_token_limit=daily_limit,
         gemini_api_key=None,
     )

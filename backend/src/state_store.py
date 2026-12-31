@@ -77,6 +77,20 @@ def _connect() -> sqlite3.Connection:
                 created_at REAL NOT NULL,
                 last_seen_at REAL NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS catalog_entries (
+                video_id TEXT PRIMARY KEY,
+                namespace TEXT NOT NULL DEFAULT 'youtube',
+                source_type TEXT NOT NULL DEFAULT 'youtube',
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                duration_sec REAL NOT NULL DEFAULT 0.0,
+                mode TEXT NOT NULL DEFAULT 'both',
+                tracks_json TEXT NOT NULL DEFAULT '[]',
+                total_size_bytes INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT,
+                updated_at REAL NOT NULL DEFAULT 0
+            );
             """
         )
         _INITIALIZED_DBS.add(key)
@@ -449,5 +463,93 @@ def revoke_client_credential(client_id: str) -> bool:
             except Exception:
                 pass
             return False
+        finally:
+            conn.close()
+
+
+# ---------- Catálogo comunitario persistente (SQLite + respaldo R2) ----------
+
+def upsert_catalog_entry(entry: dict[str, Any]) -> None:
+    video_id = str(entry.get("video_id") or "").strip()
+    source_type = str(entry.get("source_type") or "youtube").strip()
+    if not video_id or video_id.startswith("local_") or source_type == "local":
+        return
+    now = time.time()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT INTO catalog_entries
+                (video_id, namespace, source_type, title, summary, duration_sec, mode, tracks_json, total_size_bytes, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(video_id) DO UPDATE SET
+                    namespace=excluded.namespace,
+                    source_type=excluded.source_type,
+                    title=excluded.title,
+                    summary=excluded.summary,
+                    duration_sec=excluded.duration_sec,
+                    mode=excluded.mode,
+                    tracks_json=excluded.tracks_json,
+                    total_size_bytes=excluded.total_size_bytes,
+                    created_at=COALESCE(excluded.created_at, catalog_entries.created_at),
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    video_id,
+                    str(entry.get("namespace") or "youtube"),
+                    source_type,
+                    str(entry.get("title") or video_id),
+                    str(entry.get("summary") or ""),
+                    float(entry.get("duration_sec") or 0.0),
+                    str(entry.get("mode") or "both"),
+                    json.dumps(list(entry.get("tracks") or []), ensure_ascii=False),
+                    int(entry.get("total_size_bytes") or 0),
+                    entry.get("created_at"),
+                    float(entry.get("updated_at") or now),
+                ),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+        finally:
+            conn.close()
+
+
+def list_catalog_entries() -> list[dict[str, Any]]:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT video_id, namespace, source_type, title, summary, duration_sec, mode,
+                       tracks_json, total_size_bytes, created_at, updated_at
+                FROM catalog_entries
+                WHERE source_type != 'local' AND video_id NOT LIKE 'local_%'
+                ORDER BY updated_at DESC
+                """
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                out.append(
+                    {
+                        "video_id": str(r["video_id"]),
+                        "namespace": str(r["namespace"] or "youtube"),
+                        "source_type": str(r["source_type"] or "youtube"),
+                        "title": str(r["title"] or r["video_id"]),
+                        "summary": str(r["summary"] or ""),
+                        "duration_sec": float(r["duration_sec"] or 0.0),
+                        "mode": str(r["mode"] or "both"),
+                        "tracks": json.loads(r["tracks_json"] or "[]"),
+                        "total_size_bytes": int(r["total_size_bytes"] or 0),
+                        "created_at": r["created_at"],
+                        "updated_at": float(r["updated_at"] or 0.0),
+                    }
+                )
+            return out
         finally:
             conn.close()
