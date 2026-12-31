@@ -85,6 +85,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.animedubad.player.R
 import com.animedubad.player.data.ActivityStatusFormatter
 import com.animedubad.player.data.AppUpdateInfo
@@ -335,11 +336,9 @@ fun HomeScreen(
                         }
                         Spacer(Modifier.width(12.dp))
                         Column {
-                            Text(
-                                text = "Sonora AD",
-                                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                                color = TextPrimary,
-                                modifier = Modifier.semantics { heading() },
+                            SonorAdWordmark(
+                                fontSize = 26.sp,
+                                isHeading = true,
                             )
                             Text(
                                 text = "Tu video, narrado para ti",

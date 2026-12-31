@@ -67,6 +67,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.animedubad.player.player.DeviceVoiceOption
 import com.animedubad.player.player.TtsCatalogSnapshot
 import com.animedubad.player.player.loadInstalledSpanishVoicesCatalog
@@ -218,7 +219,7 @@ fun OnboardingScreen(
     var apiKeyInput by remember { mutableStateOf(initialApiKey) }
     var limitInput by remember { mutableStateOf(initialDailyTokenLimit.toString()) }
     var showAdvancedDialog by remember { mutableStateOf(false) }
-    var statusAnnouncement by remember { mutableStateOf("Paso 1 de 4: Bienvenida a Sonora AD.") }
+    var statusAnnouncement by remember { mutableStateOf("Paso 1 de 4: Bienvenida a SonorAD.") }
 
     // Motor TTS dedicado solo para muestras breves dentro del asistente (sin alterar TalkBack)
     val previewHandler = remember { Handler(Looper.getMainLooper()) }
@@ -305,7 +306,7 @@ fun OnboardingScreen(
         previewController.onCategoryCollapsedOrChanged()
         expandedCategory = -1
         statusAnnouncement = when (step) {
-            1 -> "Paso 1 de 4: Bienvenida a Sonora AD."
+            1 -> "Paso 1 de 4: Bienvenida a SonorAD."
             2 -> "Paso 2 de 4: Selección de voces en español."
             3 -> "Paso 3 de 4: Audiodescripción extendida y preferencias."
             else -> "Paso 4 de 4: Confirmación de ajustes."
@@ -338,11 +339,14 @@ fun OnboardingScreen(
             when (step) {
                 // PANTALLA 1: BIENVENIDA
                 1 -> {
+                    SonorAdWordmark(
+                        fontSize = 30.sp,
+                        isHeading = true,
+                    )
                     Text(
-                        text = "Hola, bienvenido a Sonora AD",
-                        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                        text = "Hola, bienvenido a SonorAD",
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                         color = TextPrimary,
-                        modifier = Modifier.semantics { heading() },
                     )
                     Card(
                         shape = RoundedCornerShape(18.dp),
@@ -355,7 +359,7 @@ fun OnboardingScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Text(
-                                text = "Sonora AD convierte videos y guiones en experiencias accesibles con audiodescripción y doblaje en español.",
+                                text = "SonorAD convierte videos y guiones en experiencias accesibles con audiodescripción y doblaje en español.",
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = TextPrimary,
                             )

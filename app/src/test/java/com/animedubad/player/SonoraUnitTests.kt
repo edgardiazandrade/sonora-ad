@@ -24,6 +24,7 @@ import com.animedubad.player.player.AndroidTtsVoiceSelector
 import com.animedubad.player.player.ExtendedAdCoordinator
 import com.animedubad.player.player.TtsRateCalculator
 import com.animedubad.player.player.TtsVoiceCandidate
+import com.animedubad.player.ui.BrandIdentity
 import com.animedubad.player.ui.ScreenAwakePolicy
 import com.animedubad.player.ui.VoicePreviewFocusController
 import kotlinx.serialization.encodeToString
@@ -860,5 +861,21 @@ class SonoraUnitTests {
         assertFalse(homeText.contains("LiveRegionMode.Assertive"))
         assertTrue(homeText.contains("role = Role.Tab"))
         assertTrue(homeText.contains("selected = isSelected"))
+    }
+
+    @Test
+    fun brandIdentity_usesExactSonorAdCasing_validLocalFont_andCleanTalkBackLabel() {
+        assertEquals("SonorAD", BrandIdentity.VISIBLE_NAME)
+        assertEquals("SonorAD", BrandIdentity.ACCESSIBLE_NAME)
+        assertEquals("SonorAD", BrandIdentity.PREFIX + BrandIdentity.ACCENT_SUFFIX)
+        assertFalse(BrandIdentity.ACCESSIBLE_NAME.lowercase().contains("botón"))
+
+        val fontFile = java.io.File("src/main/res/font/sonorad_brand_italic.ttf")
+        if (fontFile.isFile) {
+            assertTrue(fontFile.length() > 10_000L)
+            val header = fontFile.readBytes().take(4)
+            // Cabecera TrueType válida: 00 01 00 00
+            assertEquals(listOf<Byte>(0, 1, 0, 0), header)
+        }
     }
 }
