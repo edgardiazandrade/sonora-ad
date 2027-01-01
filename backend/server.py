@@ -213,14 +213,16 @@ def _strip_proxy_suffix_from_filename(filename: str) -> str:
 def _align_script_for_device_tts(script: Any, mode: str, local_proxy_path: Path) -> Any:
     """Aplica limpieza es-MX, Silero VAD (si disponible) y resolución de solapamientos igual que main.py."""
     from src.analyzer import EpisodeScript, Segment
-    from src.local_audio import detect_speech_intervals_vad
     from src.tts import _clean_spanish_text, _resolve_overlaps
 
     vad_intervals: list[tuple[float, float]] | None = None
-    try:
-        vad_intervals = detect_speech_intervals_vad(local_proxy_path)
-    except Exception:
-        vad_intervals = None
+    # Only AD uses speech masks. BOTH already schedules the dubbed dialogue.
+    if mode == "ad":
+        try:
+            from src.local_audio import detect_speech_intervals_vad
+            vad_intervals = detect_speech_intervals_vad(local_proxy_path)
+        except Exception as exc:
+            print(f"[alignment] using script masks: {type(exc).__name__}", flush=True)
 
     virtual_clips: list[dict[str, Any]] = []
     forbidden_dialogues: list[tuple[float, float]] = []
@@ -482,7 +484,9 @@ def execute_durable_local_pipeline(
 
         # 4b. Alineación para TTS del dispositivo (limpieza es-MX + Silero VAD + _resolve_overlaps)
         if apply_device_alignment and full_script.segments:
+            log_memory_snapshot("alignment_start", job_id=job_id, extra={"mode": rec.mode})
             full_script = _align_script_for_device_tts(full_script, rec.mode, local_proxy_path)
+            log_memory_snapshot("alignment_done", job_id=job_id, extra={"mode": rec.mode})
 
         # 5. Consolidar y exportar manifest.json con metadatos de identificación (sin alterar video_id técnico)
         repo.update_job_state(

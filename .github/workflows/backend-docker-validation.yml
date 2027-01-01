@@ -3,6 +3,7 @@ name: Backend Docker Linux Validation
 on:
   push:
     branches:
+      - fix/phase-3.6c2-memory
       - validation/phase-3.5i-docker
       - staging/phase-3.5m-render
       - integration/v0.2.7-beta
@@ -115,6 +116,25 @@ jobs:
               report('transcode_%d_%.1fs' % (i, time.monotonic()-t))
           health()
           assert 'oom_kill 0' in (cg/'memory.events').read_text()
+          if sys.argv[1] == 'candidate':
+              from unittest.mock import patch
+              from server import _align_script_for_device_tts
+              from src.analyzer import EpisodeScript, Segment
+              script = EpisodeScript(summary='test', segments=[
+                  Segment(type='dialogue' if i%2 else 'ad', start_sec=i*3, end_sec=i*3+2,
+                          speaker_id='A' if i%2 else 'AD', character_name='Test',
+                          voice_profile='female_young' if i%2 else 'narrator_ad',
+                          text='La puerta se abre.') for i in range(480)])
+              with patch('src.local_audio.detect_speech_intervals_vad', return_value=[]) as vad:
+                  result = _align_script_for_device_tts(script, 'both', long)
+                  vad.assert_not_called()
+                  assert len(result.segments) == 480
+                  report('24min_both_480_segments')
+                  ad = _align_script_for_device_tts(script, 'ad', long)
+                  vad.assert_called_once_with(long)
+                  assert ad.segments and all(s.type == 'ad' for s in ad.segments)
+              health()
+              assert 'oom_kill 0' in (cg/'memory.events').read_text()
           report('final')
           PY
             docker exec media-ci cat /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory.events || true
