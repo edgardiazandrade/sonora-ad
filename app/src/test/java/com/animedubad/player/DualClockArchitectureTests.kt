@@ -159,16 +159,59 @@ class DualClockArchitectureTests {
             .forEach { principal.applyEvent(it) }
         assertTrue(principal.isAdvancing)
 
-        // 2ª ventana silencio -> CONFIRMED_PAUSE
+        // Explicitly confirmed pause remains supported by the principal protocol.
         nowMs += 3_000L
-        val pauseEvents = observer.observeOutcome(outcome(AcousticSyncStatus.SILENCIO_PROBABLE, 50.0), MatchConfidence.INSUFFICIENT, 56.0, "ref_ep1")
-        assertEquals(AcousticClockEventType.CONFIRMED_PAUSE, pauseEvents.last().eventType)
-        val pauseRes = principal.applyEvent(pauseEvents.last())
+        val possible = observer.observeOutcome(outcome(AcousticSyncStatus.SILENCIO_PROBABLE, 50.0), MatchConfidence.INSUFFICIENT, 56.0, "ref_ep1").last()
+        assertEquals(AcousticClockEventType.POSSIBLE_PAUSE, possible.eventType)
+        val pauseRes = principal.applyEvent(possible.copy(
+            eventType = AcousticClockEventType.CONFIRMED_PAUSE,
+            previousPositionSec = 53.0,
+            candidatePositionSec = 53.0,
+            confirmationEvidence = "Explicit pause confirmation for protocol test",
+        ))
         assertEquals(EventApplicationStatus.APPLIED_CONFIRMED, pauseRes.status)
         assertFalse(principal.isAdvancing)
-        assertEquals(53.0, pauseRes.principalPositionSec, 0.01) // Conserva instante real donde empezó la pausa
-        assertTrue("Debe permitir terminar frase actual en pausa confirmada", pauseRes.ttsPermissions.allowCurrentUtteranceToFinish)
-        assertFalse("Debe impedir nuevas frases en pausa confirmada", pauseRes.ttsPermissions.allowNewUtteranceToStart)
+        assertEquals(53.0, pauseRes.principalPositionSec, 0.01)
+        assertTrue(pauseRes.ttsPermissions.allowCurrentUtteranceToFinish)
+        assertFalse(pauseRes.ttsPermissions.allowNewUtteranceToStart)
+    }
+
+    @Test
+    fun sustainedSilenceNeverFreezesPrincipalOrBlocksNewCues() {
+        var nowMs = 1_000L
+        val principal = ContinuousPlaybackClock(sessionId = 1L, monotonicTimeMsProvider = { nowMs })
+        val observer = AcousticObserverClock(sessionId = 1L, monotonicTimeMsProvider = { nowMs })
+        // Silence before initial lock must not start narration.
+        observer.observeOutcome(outcome(AcousticSyncStatus.SILENCIO_PROBABLE, null), MatchConfidence.INSUFFICIENT, 0.0, null)
+            .forEach { principal.applyEvent(it) }
+        assertFalse(principal.isAdvancing)
+        assertFalse(principal.currentTtsPermissions.allowNewUtteranceToStart)
+        observer.observeOutcome(outcome(AcousticSyncStatus.SINCRONIZADO, 50.0), MatchConfidence.CONFIRMED, 0.0, null)
+            .forEach { principal.applyEvent(it) }
+        repeat(12) { i ->
+            nowMs += 3_000L
+            val pos = 50.0 + (i + 1) * 3
+            val events = observer.observeOutcome(outcome(AcousticSyncStatus.SILENCIO_PROBABLE, 50.0), MatchConfidence.INSUFFICIENT, pos, "ref_ep1")
+            assertTrue(events.none { it.eventType.isConfirmed })
+            events.forEach { event ->
+                val r = principal.applyEvent(event)
+                assertEquals(EventApplicationStatus.IGNORED_PROVISIONAL, r.status)
+                assertTrue(r.principalIsAdvancing)
+                assertTrue(r.ttsPermissions.allowCurrentUtteranceToFinish)
+                assertTrue(r.ttsPermissions.allowNewUtteranceToStart)
+            }
+            assertEquals((pos * 1000).toLong(), principal.currentPositionMs)
+        }
+        // Audio comes back at the expected position: do not stop or replay cues.
+        val events = observer.observeOutcome(outcome(AcousticSyncStatus.SINCRONIZADO, 86.0, recovered = true), MatchConfidence.CONFIRMED, 86.0, "ref_ep1")
+        events.forEach {
+            val r = principal.applyEvent(it)
+            assertTrue(r.principalIsAdvancing)
+            assertTrue(r.ttsPermissions.allowNewUtteranceToStart)
+            assertFalse(r.shouldRealignSegments)
+            assertFalse(r.shouldResetSessionContext)
+        }
+        assertEquals(86_000L, principal.currentPositionMs)
     }
 
     // H1-7, H1-8 y H2-11: Confirmación de adelanto y retroceso

@@ -702,7 +702,7 @@ fun ExternalSyncScreen(
                             Icon(Icons.Default.GraphicEq, contentDescription = null, tint = LavenderPrimary)
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = statusTitleFor(syncStatus),
+                                text = statusTitleFor(syncStatus, principalClock?.isAdvancing == true),
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                                 color = TextPrimary,
                                 modifier = Modifier.semantics { heading() },
@@ -953,13 +953,13 @@ fun ExternalSyncScreen(
     }
 }
 
-private fun statusTitleFor(status: AcousticSyncStatus): String = when (status) {
+private fun statusTitleFor(status: AcousticSyncStatus, advancing: Boolean): String = when (status) {
     AcousticSyncStatus.INACTIVO -> "Listo para sincronizar"
     AcousticSyncStatus.ESCUCHANDO -> "Buscando contenido"
     AcousticSyncStatus.SINCRONIZADO -> "Sincronización activa"
     AcousticSyncStatus.SALTO_TEMPORAL -> "Reajustando sincronización"
-    AcousticSyncStatus.COINCIDENCIA_INSUFICIENTE -> "Señal insuficiente (suspendido)"
-    AcousticSyncStatus.SILENCIO_PROBABLE -> "Silencio probable (suspendido)"
+    AcousticSyncStatus.COINCIDENCIA_INSUFICIENTE -> if (advancing) "Señal insuficiente (reloj activo)" else "Señal insuficiente"
+    AcousticSyncStatus.SILENCIO_PROBABLE -> if (advancing) "Silencio probable (reloj activo)" else "Silencio probable"
     AcousticSyncStatus.CONTENIDO_NO_IDENTIFICADO -> "Contenido no identificado"
     AcousticSyncStatus.EDICION_DIFERENTE -> "Selecciona la edición"
     AcousticSyncStatus.ERROR_CAPTURA -> "Error de micrófono"

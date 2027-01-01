@@ -653,19 +653,28 @@ class AcousticObserverClock(
             }
 
             AcousticSyncStatus.SILENCIO_PROBABLE -> {
-                // 2 ventanas consecutivas de silencio sostenido -> PAUSA CONFIRMADA
-                val pausePos = activeMarker?.principalPosAtDetectionSec ?: principalPositionSec
-                activeMarker = null
+                // Low RMS cannot distinguish an intentional soundtrack silence from a TV pause.
+                // Even repeated silent windows are provisional; never freeze the principal clock.
+                if (activeMarker?.markerType != AcousticClockEventType.POSSIBLE_PAUSE) {
+                    activeMarker = ProvisionalMarker(
+                        markerType = AcousticClockEventType.POSSIBLE_PAUSE,
+                        createdAtMs = nowMs,
+                        expirationTimestamp = nowMs + provisionalMarkerTtlMs,
+                        principalPosAtDetectionSec = principalPositionSec,
+                        candidatePosSec = candPos,
+                        candidateRefId = candRef,
+                    )
+                }
                 events.add(
                     nextEvent(
-                        type = AcousticClockEventType.CONFIRMED_PAUSE,
+                        type = AcousticClockEventType.POSSIBLE_PAUSE,
                         nowMs = nowMs,
                         prevRef = principalReferenceId,
                         candRef = candRef,
-                        prevPosSec = pausePos,
-                        candPosSec = pausePos,
+                        prevPosSec = principalPositionSec,
+                        candPosSec = candPos,
                         confidence = confidence,
-                        evidence = "Pausa/silencio sostenido confirmado en 2 ventanas consecutivas.",
+                        evidence = "Silencio ambiental probable; no confirma una pausa de la TV.",
                     )
                 )
             }
