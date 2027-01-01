@@ -1510,6 +1510,7 @@ private fun FreeApiSettingsDialog(
 
                 OutlinedTextField(
                     value = serverUrl,
+                    readOnly = true,
                     onValueChange = { serverUrl = it },
                     label = { Text("URL del servidor") },
                     placeholder = { Text(com.animedubad.player.data.BackendClient.DEFAULT_BACKEND_URL) },
