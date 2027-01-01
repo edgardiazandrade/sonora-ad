@@ -86,7 +86,8 @@ jobs:
               sleep 1
             done
             docker logs media-ci 2>&1 | tail -12
-            docker exec -i media-ci python - "$mode" <<'PY'
+            rc=0
+            docker exec -i media-ci python - "$mode" <<'PY' || rc=$?
           from pathlib import Path
           import sys, time, urllib.request
           from src.media import make_analysis_clip, get_media_duration, cut_clip
@@ -114,7 +115,15 @@ jobs:
           assert 'oom_kill 0' in (cg/'memory.events').read_text()
           report('final')
           PY
+            docker exec media-ci cat /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory.events || true
             docker rm -f media-ci
+            if (( rc != 0 )); then
+              if [[ "$mode" == baseline ]]; then
+                echo "::warning::Reference run failed (exit $rc); testing candidate independently"
+              else
+                exit "$rc"
+              fi
+            fi
           done
 
       - name: Start isolated PostgreSQL 16
