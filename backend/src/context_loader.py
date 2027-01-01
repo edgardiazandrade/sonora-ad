@@ -238,18 +238,27 @@ def load_character_collage(max_images: int = 16) -> tuple[bytes, str, list[str]]
     rows = math.ceil(len(entries) / cols)
     total_cells = cols * rows
 
+    from src.media import format_drawtext_fontfile, resolve_drawtext_font
+
     ffmpeg = get_ffmpeg_exe()
+    resolved_font = resolve_drawtext_font()
     cmd = [ffmpeg, "-y", "-nostdin"]
     filter_lines: list[str] = []
     for idx, (char_name, img_path, _) in enumerate(entries):
         cmd.extend(["-i", str(img_path)])
         safe_label = _escape_drawtext(char_name[:24])
-        filter_lines.append(
+        base_cell = (
             f"[{idx}:v]scale={cell_w}:{img_h}:force_original_aspect_ratio=decrease,"
-            f"pad={cell_w}:{cell_h}:(ow-iw)/2:(256-ih)/2:color=0x181818,"
-            f"drawtext=fontfile='C\\:/Windows/Fonts/arial.ttf':text='{safe_label}':"
-            f"fontcolor=white:fontsize=20:x=(w-text_w)/2:y={img_h + 8}[c{idx}]"
+            f"pad={cell_w}:{cell_h}:(ow-iw)/2:(256-ih)/2:color=0x181818"
         )
+        if resolved_font:
+            esc_font = format_drawtext_fontfile(resolved_font)
+            filter_lines.append(
+                f"{base_cell},drawtext=fontfile='{esc_font}':text='{safe_label}':"
+                f"fontcolor=white:fontsize=20:x=(w-text_w)/2:y={img_h + 8}[c{idx}]"
+            )
+        else:
+            filter_lines.append(f"{base_cell}[c{idx}]")
 
     # Celdas vacías negras para completar la última fila de la cuadrícula
     for pad_idx in range(len(entries), total_cells):

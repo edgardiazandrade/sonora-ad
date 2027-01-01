@@ -29,6 +29,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
 
 COPY main.py server.py supervisor.py ./
 COPY src/ ./src/
+COPY migrations/ ./migrations/
 
 RUN mkdir -p cache_overlays/youtube work/server_jobs && \
     chown -R user:user /app /opt/bgutil

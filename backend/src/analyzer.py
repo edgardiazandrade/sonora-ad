@@ -470,6 +470,8 @@ def _generate_with_fallbacks(
     temperature: float = 0.15,
     metrics_out: list[dict[str, object]] | None = None,
     immediate_cascade: bool = False,
+    quota_scope: str | None = None,
+    daily_token_limit: int | None = None,
 ) -> tuple[str, str]:
     """Ejecuta generate_content: cascada inmediata (1 intento/modelo) o reintentos sobre 1 modelo."""
     models_to_try = [m for m in candidate_models if m] or [DEFAULT_GEMINI_MODEL]
@@ -487,7 +489,7 @@ def _generate_with_fallbacks(
                     print(f"[Gemini:{label}] Ejecutando con {model_name} ...")
                 t0 = time.time()
                 try:
-                    check_gemini_quota_before_call()
+                    check_gemini_quota_before_call(scope=quota_scope, max_tokens_override=daily_token_limit)
                     response = client.models.generate_content(
                         model=model_name,
                         contents=contents,
@@ -504,6 +506,7 @@ def _generate_with_fallbacks(
                             output_tokens=int(m["output_tokens"]),
                             total_tokens=int(m["total_tokens"]),
                             model=model_name,
+                            scope=quota_scope,
                         )
                         if metrics_out is not None:
                             metrics_out.append(m)
@@ -544,7 +547,7 @@ def _generate_with_fallbacks(
         print(f"[Gemini:{label}] Ejecutando con {model_name} ...")
         t0 = time.time()
         try:
-            check_gemini_quota_before_call()
+            check_gemini_quota_before_call(scope=quota_scope, max_tokens_override=daily_token_limit)
             response = client.models.generate_content(
                 model=model_name,
                 contents=contents,
@@ -561,6 +564,7 @@ def _generate_with_fallbacks(
                     output_tokens=int(m["output_tokens"]),
                     total_tokens=int(m["total_tokens"]),
                     model=model_name,
+                    scope=quota_scope,
                 )
                 if metrics_out is not None:
                     metrics_out.append(m)
@@ -595,6 +599,8 @@ def _polish_script_text_only(
     script: EpisodeScript,
     guide_text: str,
     metrics_out: list[dict[str, object]] | None = None,
+    quota_scope: str | None = None,
+    daily_token_limit: int | None = None,
 ) -> EpisodeScript:
     """Paso 2 (Opción A, 1 sola llamada compacta por capítulo): pule es-MX y glosario."""
     if not script.segments:
@@ -657,6 +663,8 @@ def _polish_script_text_only(
             temperature=0.1,
             metrics_out=metrics_out,
             immediate_cascade=True,
+            quota_scope=quota_scope,
+            daily_token_limit=daily_token_limit,
         )
         polished = PolishedBatch.model_validate_json(raw_polished)
         by_index = {
@@ -794,11 +802,15 @@ def analyze_video_with_gemini(
     general_video: bool = False,
     subtitle_lines_for_chunk: list[tuple[int, float, str]] | None = None,
     subtitle_speakers_out: dict[int, tuple[str, VoiceProfile]] | None = None,
+    *,
+    api_key: str | None = None,
+    quota_scope: str | None = None,
+    daily_token_limit: int | None = None,
 ) -> EpisodeScript:
     """Sube el video a Gemini Files API, extrae el guion + AD con marcas MM:SS y guarda el JSON."""
     load_dotenv()
-    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-    if not api_key or api_key.strip().startswith("pega_aqui"):
+    eff_api_key = (api_key or "").strip() or (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+    if not eff_api_key or eff_api_key.startswith("pega_aqui"):
         raise RuntimeError(
             "Falta GEMINI_API_KEY.\n"
             "1. Consigue una API key gratuita en Google AI Studio (https://aistudio.google.com/apikey).\n"
@@ -807,7 +819,7 @@ def analyze_video_with_gemini(
         )
 
     chosen_model = model or os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
-    client = genai.Client(api_key=api_key.strip())
+    client = genai.Client(api_key=eff_api_key)
     max_duration = get_media_duration(video_path)
 
     print(f"[Gemini] Subiendo {video_path.name} ({max_duration:.1f}s) ...")
@@ -913,6 +925,8 @@ def analyze_video_with_gemini(
             label=f"Visual {mode.upper()}",
             temperature=0.15,
             metrics_out=metrics_out,
+            quota_scope=quota_scope,
+            daily_token_limit=daily_token_limit,
         )
 
         raw_script = GeminiChunkScript.model_validate_json(raw_text)
@@ -958,6 +972,9 @@ def _analyze_chunk_with_autosplit(
     analysis_fps: float = 1.0,
     subtitle_segments: list[Segment] | None = None,
     subtitle_speakers_out: dict[int, tuple[str, VoiceProfile]] | None = None,
+    api_key: str | None = None,
+    quota_scope: str | None = None,
+    daily_token_limit: int | None = None,
 ) -> tuple[list[Segment], list[str]]:
     """Analiza un bloque y, si falla por tamaño/truncamiento, lo subdivide automáticamente en 2 mitades."""
     chunk_script_path = work_dir / f"chunk_{mode}_v5_{chunk_tag}_script.json"
@@ -980,9 +997,15 @@ def _analyze_chunk_with_autosplit(
     chunk_clip_path = work_dir / f"chunk_{mode}_v5_{chunk_tag}_480p.mp4"
     print(
         f"[Gemini] Preparando bloque {chunk_tag} "
-        f"({offset:.0f}s–{offset + dur:.0f}s) en 480p/{analysis_fps:g}fps con reloj MM:SS..."
+        f"({offset:.0f}s–{offset + dur:.0f}s) en 480p/{analysis_fps:g}fps..."
     )
-    make_analysis_clip(video_path, chunk_clip_path, start_sec=offset, duration_sec=dur, fps=analysis_fps)
+    effective_clip_path = make_analysis_clip(
+        video_path,
+        chunk_clip_path,
+        start_sec=offset,
+        duration_sec=dur,
+        fps=analysis_fps,
+    )
     chunk_sub_lines: list[tuple[int, float, str]] | None = None
     if subtitle_segments:
         chunk_sub_lines = [
@@ -994,7 +1017,7 @@ def _analyze_chunk_with_autosplit(
     t_start = time.time()
     try:
         cs = analyze_video_with_gemini(
-            chunk_clip_path,
+            effective_clip_path,
             chunk_script_path,
             model=model,
             mode=mode,
@@ -1004,6 +1027,9 @@ def _analyze_chunk_with_autosplit(
             general_video=general_video,
             subtitle_lines_for_chunk=chunk_sub_lines,
             subtitle_speakers_out=subtitle_speakers_out,
+            api_key=api_key,
+            quota_scope=quota_scope,
+            daily_token_limit=daily_token_limit,
         )
         # Pausa breve en bloques de 4 min; mayor pausa solo si un bloque supera 6 min
         elapsed = time.time() - t_start
@@ -1036,15 +1062,21 @@ def _analyze_chunk_with_autosplit(
                 model, mode, metrics_out, continuity_text, min_split_sec=min_split_sec,
                 general_video=general_video, analysis_fps=analysis_fps,
                 subtitle_segments=subtitle_segments, subtitle_speakers_out=subtitle_speakers_out,
+                api_key=api_key, quota_scope=quota_scope, daily_token_limit=daily_token_limit,
             )
             segs_b, sums_b = _analyze_chunk_with_autosplit(
                 video_path, work_dir, f"{chunk_tag}b", offset + half, dur - half,
                 model, mode, metrics_out, continuity_text, min_split_sec=min_split_sec,
                 general_video=general_video, analysis_fps=analysis_fps,
                 subtitle_segments=subtitle_segments, subtitle_speakers_out=subtitle_speakers_out,
+                api_key=api_key, quota_scope=quota_scope, daily_token_limit=daily_token_limit,
             )
             return segs_a + segs_b, sums_a + sums_b
         raise
+
+
+class JobCancelledError(RuntimeError):
+    """Indica cancelación explícita del usuario durante el procesamiento por bloques."""
 
 
 def analyze_video_chunked(
@@ -1058,10 +1090,32 @@ def analyze_video_chunked(
     analysis_fps: float = 1.0,
     subtitle_segments: list[Segment] | None = None,
     subtitle_speakers_out: dict[int, tuple[str, VoiceProfile]] | None = None,
+    *,
+    checkpoint_manager: Any | None = None,
+    durable_job: Any | None = None,
+    state_repository: Any | None = None,
+    lease_id: str | None = None,
+    fencing_token: int = 0,
+    lease_heartbeat: Any | None = None,
+    clock: Any | None = None,
+    extended_ad: bool = False,
+    duration_override: float | None = None,
+    chunk_executor: Any | None = None,
+    worker_id: str = "worker-main",
+    events_sink: list[dict[str, Any]] | None = None,
+    cancel_check: Any | None = None,
+    on_progress: Any | None = None,
+    api_key: str | None = None,
+    quota_scope: str | None = None,
+    daily_token_limit: int | None = None,
 ) -> EpisodeScript:
-    """Analiza un video en bloques dinámicos de 4 min (+ 5 s solapamiento), óptimo para gemini-3.5-flash-lite."""
+    """Analiza un video en bloques dinámicos de 4 min (+ 5 s solapamiento), óptimo para gemini-3.5-flash-lite.
+
+    Cuando se proporcionan `checkpoint_manager` y `durable_job`, envuelve el procesamiento real
+    con checkpoints verificados por bloque (Fase 3.4A) sin alterar prompts, segmentación ni AD.
+    """
     work_dir.mkdir(parents=True, exist_ok=True)
-    total_duration = get_media_duration(video_path)
+    total_duration = float(duration_override) if (duration_override is not None and duration_override > 0) else get_media_duration(video_path)
     offsets = compute_dynamic_chunks(total_duration, chunk_sec=chunk_sec, min_chunk_sec=120.0, overlap_sec=5.0)
     continuity_text = "" if general_video else _load_recent_continuity(max_entries=3)
 
@@ -1075,22 +1129,227 @@ def analyze_video_chunked(
     gemini_metrics: list[dict[str, object]] = []
     character_gender_profile: dict[str, VoiceProfile] = {}
 
-    for idx, (offset, dur) in enumerate(offsets, start=1):
-        chunk_segs, chunk_sums = _analyze_chunk_with_autosplit(
-            video_path=video_path,
-            work_dir=work_dir,
-            chunk_tag=f"{idx:02d}",
-            offset=offset,
-            dur=dur,
-            model=model,
+    params_fp = ""
+    valid_checkpoints: dict[int, Any] = {}
+    eff_repo = state_repository or (getattr(checkpoint_manager, "state_repository", None) if checkpoint_manager is not None else None)
+    eff_ft = max(0, int(fencing_token or 0))
+    now_fn = clock
+
+    def _cur_now() -> float | None:
+        return float(now_fn()) if now_fn is not None else None
+
+    if checkpoint_manager is not None and durable_job is not None:
+        from src.checkpoint_manager import BlockSpec
+        from src.durable_storage import DurableJobState, emit_pipeline_event
+
+        params_fp = checkpoint_manager.build_params_fingerprint(
             mode=mode,
-            metrics_out=gemini_metrics,
-            continuity_text=continuity_text,
-            general_video=general_video,
+            extended_ad=extended_ad,
             analysis_fps=analysis_fps,
-            subtitle_segments=subtitle_segments,
-            subtitle_speakers_out=subtitle_speakers_out,
+            general_video=general_video,
         )
+        planned_meta = [
+            {"block_index": idx - 1, "start_sec": round(off, 2), "end_sec": round(off + d, 2)}
+            for idx, (off, d) in enumerate(offsets, start=1)
+        ]
+        if eff_repo is not None and eff_ft > 0:
+            durable_job = eff_repo.update_job_state(
+                durable_job.job_id,
+                DurableJobState.ANALYZING,
+                fencing_token=eff_ft,
+                worker_id=worker_id,
+                lease_id=lease_id,
+                now_ts=_cur_now(),
+                total_blocks=len(offsets),
+                planned_blocks=planned_meta,
+                progress_message="Analizando bloques con checkpoints durables...",
+                events_sink=events_sink,
+            )
+        else:
+            durable_job = checkpoint_manager.job_store.transition_state(
+                durable_job.job_id,
+                DurableJobState.ANALYZING,
+                total_blocks=len(offsets),
+                planned_blocks=planned_meta,
+                progress_message="Analizando bloques con checkpoints durables...",
+                events_sink=events_sink,
+            )
+        valid_checkpoints = checkpoint_manager.load_valid_completed_blocks(
+            durable_job.job_id,
+            durable_job.proxy_sha256,
+            expected_params_fingerprint=params_fp,
+            events_sink=events_sink,
+        )
+
+    exec_fn = chunk_executor or _analyze_chunk_with_autosplit
+    resolved_model_name = resolve_gemini_model(model)
+
+    for idx, (offset, dur) in enumerate(offsets, start=1):
+        b_idx = idx - 1
+        if cancel_check is not None and cancel_check():
+            raise JobCancelledError("Trabajo cancelado por el usuario.")
+
+        chunk_segs: list[Segment]
+        chunk_sums: list[str]
+
+        if checkpoint_manager is not None and durable_job is not None and b_idx in valid_checkpoints:
+            from src.durable_storage import emit_pipeline_event
+
+            cp = valid_checkpoints[b_idx]
+            emit_pipeline_event(
+                "CHECKPOINT_REUSED",
+                job_id=durable_job.job_id,
+                block_id=cp.block_id,
+                events_sink=events_sink,
+                block_index=b_idx,
+            )
+            chunk_segs = [Segment.model_validate(s) for s in (cp.result_json.get("segments") or [])]
+            raw_sum = str(cp.result_json.get("summary") or "").strip()
+            chunk_sums = [raw_sum] if raw_sum else []
+            if on_progress is not None:
+                pct_done = int(20 + (idx / max(1, len(offsets))) * 65)
+                on_progress(pct_done, f"Reutilizando bloque {idx} de {len(offsets)} ya guardado...", raw_sum)
+        else:
+            block_id = None
+            spec = None
+            if checkpoint_manager is not None and durable_job is not None:
+                from src.checkpoint_manager import BlockSpec, LeaseLostError
+                from src.durable_storage import emit_pipeline_event
+
+                if lease_heartbeat is not None:
+                    lease_heartbeat.ensure_valid(now_ts=_cur_now())
+                    if not lease_heartbeat.beat(now_ts=_cur_now()):
+                        lease_heartbeat.ensure_valid(now_ts=_cur_now())
+                else:
+                    if not checkpoint_manager.is_job_lease_owner(
+                        durable_job.job_id,
+                        worker_id,
+                        lease_id=lease_id,
+                        fencing_token=(eff_ft if eff_ft > 0 else None),
+                        now_ts=_cur_now(),
+                    ):
+                        raise LeaseLostError(
+                            f"Worker '{worker_id}' perdió el job lease de '{durable_job.job_id}' antes de iniciar bloque {b_idx}."
+                        )
+                    checkpoint_manager.renew_job_lease(
+                        durable_job.job_id,
+                        worker_id,
+                        lease_id=lease_id,
+                        fencing_token=(eff_ft if eff_ft > 0 else None),
+                        now_ts=_cur_now(),
+                    )
+
+                spec = BlockSpec(block_index=b_idx, start_sec=round(offset, 2), end_sec=round(offset + dur, 2))
+                block_id = checkpoint_manager.build_block_id(
+                    durable_job.job_id,
+                    durable_job.proxy_sha256,
+                    spec.block_index,
+                    spec.start_sec,
+                    spec.end_sec,
+                )
+                if not checkpoint_manager.acquire_block_lease(block_id, worker_id):
+                    raise RuntimeError(f"Bloque {b_idx} ya está siendo procesado por otro worker.")
+                emit_pipeline_event("BLOCK_STARTED", job_id=durable_job.job_id, block_id=block_id, events_sink=events_sink, block_index=b_idx)
+
+            try:
+                if cancel_check is not None and cancel_check():
+                    raise JobCancelledError("Trabajo cancelado por el usuario.")
+
+                if on_progress is not None:
+                    pct_cur = int(20 + ((idx - 1) / max(1, len(offsets))) * 65)
+                    on_progress(pct_cur, f"Analizando bloque {idx} de {len(offsets)} con Gemini...", "")
+
+                chunk_kwargs: dict[str, Any] = {
+                    "video_path": video_path,
+                    "work_dir": work_dir,
+                    "chunk_tag": f"{idx:02d}",
+                    "offset": offset,
+                    "dur": dur,
+                    "model": model,
+                    "mode": mode,
+                    "metrics_out": gemini_metrics,
+                    "continuity_text": continuity_text,
+                    "general_video": general_video,
+                    "analysis_fps": analysis_fps,
+                    "subtitle_segments": subtitle_segments,
+                    "subtitle_speakers_out": subtitle_speakers_out,
+                }
+                if api_key is not None or quota_scope is not None or daily_token_limit is not None:
+                    chunk_kwargs["api_key"] = api_key
+                    chunk_kwargs["quota_scope"] = quota_scope
+                    chunk_kwargs["daily_token_limit"] = daily_token_limit
+                chunk_segs, chunk_sums = exec_fn(**chunk_kwargs)
+                if cancel_check is not None and cancel_check():
+                    raise JobCancelledError("Trabajo cancelado por el usuario.")
+
+                if checkpoint_manager is not None and durable_job is not None and spec is not None:
+                    if lease_heartbeat is not None:
+                        lease_heartbeat.ensure_valid(now_ts=_cur_now())
+                    payload = {
+                        "segments": [s.model_dump() for s in chunk_segs],
+                        "summary": " ".join(s.strip() for s in chunk_sums if s.strip()),
+                    }
+                    checkpoint_manager.commit_block_result(
+                        job=durable_job,
+                        spec=spec,
+                        model_used=resolved_model_name,
+                        result_json=payload,
+                        params_fingerprint=params_fp,
+                        worker_id=worker_id,
+                        require_job_lease=True,
+                        lease_id=lease_id,
+                        fencing_token=eff_ft,
+                        now_ts=_cur_now(),
+                        events_sink=events_sink,
+                    )
+                    durable_job = (
+                        eff_repo.get_job(durable_job.job_id)
+                        if eff_repo is not None
+                        else checkpoint_manager.job_store.get_job(durable_job.job_id)
+                    ) or durable_job
+                    if on_progress is not None:
+                        pct_done = int(20 + (idx / max(1, len(offsets))) * 65)
+                        on_progress(
+                            pct_done,
+                            f"Bloque {idx} de {len(offsets)} verificado y guardado.",
+                            payload["summary"],
+                        )
+            except JobCancelledError:
+                raise
+            except Exception as exc:
+                from src.lease_coordinator import LeaseError
+
+                if isinstance(exc, LeaseError):
+                    raise
+                if checkpoint_manager is not None and durable_job is not None and spec is not None:
+                    from src.durable_storage import emit_pipeline_event
+
+                    try:
+                        checkpoint_manager.record_block_failure(
+                            job=durable_job,
+                            spec=spec,
+                            model_used=resolved_model_name,
+                            error_message=str(exc),
+                            params_fingerprint=params_fp,
+                            fencing_token=(eff_ft if eff_ft > 0 else None),
+                            worker_id=worker_id,
+                            lease_id=lease_id,
+                            now_ts=_cur_now(),
+                        )
+                    except LeaseError:
+                        pass
+                    emit_pipeline_event(
+                        "BLOCK_FAILED",
+                        job_id=durable_job.job_id,
+                        block_id=block_id,
+                        events_sink=events_sink,
+                        block_index=b_idx,
+                        error=str(exc),
+                    )
+                raise
+            finally:
+                if checkpoint_manager is not None and block_id is not None:
+                    checkpoint_manager.release_block_lease(block_id, worker_id)
         for s_txt in chunk_sums:
             clean_s = s_txt.strip()
             if clean_s:
@@ -1133,16 +1392,18 @@ def analyze_video_chunked(
     if polished_cache.exists():
         print(f"[Gemini:Pulido es-MX] Reutilizando guion ya pulido: {polished_cache.name}")
         full_script = load_script(polished_cache)
-    elif full_script.segments:
+    elif full_script.segments and chunk_executor is None:
         load_dotenv()
-        api_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
-        if api_key and not api_key.startswith("pega_aqui"):
-            client = genai.Client(api_key=api_key)
+        eff_polish_key = (api_key or "").strip() or (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+        if eff_polish_key and not eff_polish_key.startswith("pega_aqui"):
+            client = genai.Client(api_key=eff_polish_key)
             full_script = _polish_script_text_only(
                 client,
                 full_script,
                 "" if general_video else load_series_guide(),
                 metrics_out=gemini_metrics,
+                quota_scope=quota_scope,
+                daily_token_limit=daily_token_limit,
             )
             polished_cache.write_text(
                 json.dumps(full_script.model_dump(), ensure_ascii=False, indent=2),

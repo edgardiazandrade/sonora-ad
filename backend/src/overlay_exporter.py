@@ -160,6 +160,7 @@ def export_overlay_package(
     clips_by_track: dict[str, list[dict[str, Any]]],
     source_url_override: str | None = None,
     video_id_override: str | None = None,
+    identification: dict[str, Any] | None = None,
 ) -> Path:
     """Exporta un paquete ligero (manifest.json + pistas .opus) sin incluir el video original ni rutas locales."""
     overlay_dir.mkdir(parents=True, exist_ok=True)
@@ -231,7 +232,7 @@ def export_overlay_package(
 
     summary_text = (getattr(script, "summary", "") or "").strip()
 
-    manifest = {
+    manifest: dict[str, Any] = {
         "schema_version": 1,
         "source_type": source_type,
         "source_url": effective_url or None,
@@ -248,6 +249,8 @@ def export_overlay_package(
         "segments": segments_summary,
         "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
     }
+    if identification is not None:
+        manifest["identification"] = identification
 
     manifest_path = overlay_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
