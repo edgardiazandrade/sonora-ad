@@ -162,7 +162,7 @@ class MainActivity : ComponentActivity() {
                     val currentVer = runCatching {
                         packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.0"
                     }.getOrDefault("0.1.0")
-                    val update = AppUpdateChecker.checkForUpdate(currentVer)
+                    val update = if (false) AppUpdateChecker.checkForUpdate(currentVer) else null
                     if (update != null) {
                         availableUpdate = update
                         sendUpdateAvailableNotification(update)
