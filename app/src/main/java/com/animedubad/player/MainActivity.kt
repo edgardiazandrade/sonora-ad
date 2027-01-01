@@ -37,23 +37,41 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
+import com.animedubad.player.acoustic.AcousticIndexRepository
+import com.animedubad.player.acoustic.FingerprintGenerationResult
+import com.animedubad.player.acoustic.LocalVideoFingerprintGenerator
+import com.animedubad.player.acoustic.ReferenceMetadata
+import com.animedubad.player.acoustic.SrafValidationResult
 import com.animedubad.player.data.ActivityStatusFormatter
 import com.animedubad.player.data.AppUpdateChecker
 import com.animedubad.player.data.AppUpdateInfo
 import com.animedubad.player.data.BackendClient
 import com.animedubad.player.data.CatalogItem
+import com.animedubad.player.data.ContentMediaCategory
+import com.animedubad.player.data.ContentSourceKind
 import com.animedubad.player.data.ExistingContentDetector
 import com.animedubad.player.data.ExistingContentMatch
 import com.animedubad.player.data.ExistingMatchKind
 import com.animedubad.player.data.InstalledOverlayPackage
+import com.animedubad.player.data.LocalMediaInspection
+import com.animedubad.player.data.LocalProxyTranscoder
 import com.animedubad.player.data.LocalVideoAccessStatus
 import com.animedubad.player.data.LocalVideoCheckResult
 import com.animedubad.player.data.LocalVideoIdentityValidator
 import com.animedubad.player.data.OverlayRepository
+import com.animedubad.player.data.ProcessingErrorClassifier
+import com.animedubad.player.data.ProcessingStage
+import com.animedubad.player.data.ProxyCacheManager
 import com.animedubad.player.data.RelinkMatchConfidence
 import com.animedubad.player.data.RelinkValidationResult
+import com.animedubad.player.data.SonoradEntitlementPolicy
+import com.animedubad.player.data.StructuredProcessingException
 import com.animedubad.player.data.UserFacingNetworkException
 import com.animedubad.player.data.YouTubeUrlParser
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
+import com.animedubad.player.ui.ExternalSyncScreen
 import com.animedubad.player.ui.HomeScreen
 import com.animedubad.player.ui.LoadingScreen
 import com.animedubad.player.ui.OnboardingScreen
@@ -82,6 +100,9 @@ private sealed class ScreenState {
         val localVideoUri: Uri? = null,
         val overlayPackage: InstalledOverlayPackage? = null,
         val preferredMode: String = "both",
+    ) : ScreenState()
+    data class ExternalSync(
+        val initialPackage: InstalledOverlayPackage? = null,
     ) : ScreenState()
 }
 
@@ -117,6 +138,9 @@ class MainActivity : ComponentActivity() {
         }
 
         val repository = OverlayRepository(applicationContext)
+        val acousticIndexRepository = AcousticIndexRepository(applicationContext)
+        // Limpiar proxies temporales huérfanos de cierres inesperados previos sin tocar videos originales
+        ProxyCacheManager.cleanupStaleProxies(applicationContext.cacheDir)
         val backendClient = BackendClient(repository)
         val sharedYouTubeId = extractSharedYouTubeId(intent)
 
@@ -124,6 +148,9 @@ class MainActivity : ComponentActivity() {
             AudioDubTheme {
                 val scope = rememberCoroutineScope()
                 var packages by remember { mutableStateOf(repository.listInstalledPackages()) }
+                var acousticIndexIds by remember {
+                    mutableStateOf(acousticIndexRepository.listStoredIndices().map { it.contentId }.toSet())
+                }
                 var catalogItems by remember { mutableStateOf<List<CatalogItem>>(emptyList()) }
                 var catalogOffset by remember { mutableIntStateOf(0) }
                 var hasMoreCatalog by remember { mutableStateOf(false) }
@@ -406,6 +433,7 @@ class MainActivity : ComponentActivity() {
 
                     ScreenState.Home -> HomeScreen(
                         packages = packages,
+                        acousticIndexIds = acousticIndexIds,
                         catalogItems = catalogItems,
                         isLoadingCatalog = isLoadingServer,
                         hasMoreCatalog = hasMoreCatalog,
@@ -480,6 +508,9 @@ class MainActivity : ComponentActivity() {
                         onLoadMoreCatalog = { refreshCatalogFromServer(reset = false) },
                         onDownloadCatalogScript = { item -> downloadCatalogTextScript(item) },
                         onOpenPackage = { pkg -> openInstalledPackageSafely(pkg) },
+                        onOpenExternalSync = { pkg ->
+                            screen = ScreenState.ExternalSync(initialPackage = pkg)
+                        },
                         onDeletePackage = { pkg ->
                             repository.deletePackage(pkg)
                             packages = repository.listInstalledPackages()
@@ -541,7 +572,10 @@ class MainActivity : ComponentActivity() {
                         catalogItems = catalogItems,
                         isLoadingServer = isLoadingServer,
                         statusMessage = statusMessage,
-                        onBack = { screen = ScreenState.Home },
+                        onBack = {
+                            acousticIndexIds = acousticIndexRepository.listStoredIndices().map { it.contentId }.toSet()
+                            screen = ScreenState.Home
+                        },
                         onRefreshServer = { refreshCatalogFromServer() },
                         onSelectResult = { result ->
                             if (result.localPackage != null) {
@@ -563,6 +597,20 @@ class MainActivity : ComponentActivity() {
                                 statusMessage = "Este paquete local requiere seleccionar su video en tu dispositivo."
                                 screen = ScreenState.Home
                             }
+                        },
+                    )
+
+                    is ScreenState.ExternalSync -> ExternalSyncScreen(
+                        initialPackage = s.initialPackage,
+                        installedPackages = packages,
+                        adVoiceName = adVoice,
+                        maleVoiceName = maleVoice,
+                        femaleVoiceName = femaleVoice,
+                        extraVoiceName = extraVoice,
+                        ttsBaseSpeed = ttsSpeed,
+                        onBack = {
+                            acousticIndexIds = acousticIndexRepository.listStoredIndices().map { it.contentId }.toSet()
+                            screen = ScreenState.Home
                         },
                     )
 
@@ -656,10 +704,143 @@ class MainActivity : ComponentActivity() {
                         LaunchedEffect(s.localVideoUri, s.mode, s.attempt) {
                             loadingError = null
                             readyPackageForPlayer = null
-                            loadingPercent = 5
-                            loadingMessage = "Preparando video local..."
+                            loadingPercent = 2
+                            loadingMessage = "Leyendo video original..."
                             loadingLiveSummary = ""
 
+                            val linkMeta = withContext(Dispatchers.IO) {
+                                repository.inspectLocalVideoMetadata(
+                                    uri = s.localVideoUri,
+                                    displayNameFallback = s.displayName,
+                                    hasPersistablePermission = selectedLocalHasPersistablePerm,
+                                )
+                            }
+                            val mediaInspection = withContext(Dispatchers.IO) {
+                                LocalProxyTranscoder.inspectLocalMedia(
+                                    context = applicationContext,
+                                    videoUri = s.localVideoUri,
+                                    fallbackSizeBytes = linkMeta.sizeBytes,
+                                )
+                            }
+
+                            // 1) Huella acústica (.sraf) DESACOPLADA: se genera primero desde el audio ORIGINAL
+                            //    y se guarda provisionalmente para sobrevivir aunque falle la red, el proxy o Gemini.
+                            var provisionalFingerprintReady = false
+                            var srafCoverageNote = ""
+                            val fpGate = SonoradEntitlementPolicy.canGenerateAcousticFingerprint(
+                                entitlement = SonoradEntitlementPolicy.currentBuildEntitlement(),
+                                source = ContentSourceKind.LOCAL_VIDEO,
+                                mediaCategory = ContentMediaCategory.GENERAL_VIDEO,
+                            )
+                            if (fpGate.allowed) {
+                                val existingProv = withContext(Dispatchers.IO) {
+                                    acousticIndexRepository.findByPartialSha256(linkMeta.partialSha256)
+                                }
+                                if (existingProv != null && acousticIndexRepository.inspectIntegrity(existingProv) == "VALID") {
+                                    provisionalFingerprintReady = true
+                                    srafCoverageNote = AcousticIndexRepository.formatCoverageSummaryEs(existingProv)
+                                } else {
+                                    loadingPercent = 5
+                                    loadingMessage = "Generando huella acústica (.sraf) desde audio original..."
+                                    val provWorkId = AcousticIndexRepository.buildProvisionalWorkId(
+                                        partialSha256 = linkMeta.partialSha256,
+                                        sizeBytes = linkMeta.sizeBytes,
+                                    )
+                                    val refMeta = ReferenceMetadata(
+                                        contentId = provWorkId,
+                                        title = s.displayName.substringBeforeLast('.').ifBlank { "Video local" },
+                                        edition = "Local",
+                                        referenceId = LocalVideoFingerprintGenerator.buildDeterministicReferenceId(
+                                            contentId = provWorkId,
+                                            edition = "Local",
+                                            partialSha256 = linkMeta.partialSha256,
+                                        ),
+                                        durationSec = (mediaInspection.durationMs.coerceAtLeast(linkMeta.durationMs).coerceAtLeast(0L)) / 1000.0,
+                                    )
+                                    val genRes = withContext(Dispatchers.Default) {
+                                        LocalVideoFingerprintGenerator.generateFromUri(
+                                            context = applicationContext,
+                                            videoUri = s.localVideoUri,
+                                            metadata = refMeta,
+                                            isCancelled = { !isActive },
+                                            onProgress = { frac ->
+                                                loadingPercent = (5 + (frac * 15f).toInt()).coerceIn(5, 20)
+                                            },
+                                        )
+                                    }
+                                    when (genRes) {
+                                        is FingerprintGenerationResult.Success -> {
+                                            val provSave = withContext(Dispatchers.IO) {
+                                                acousticIndexRepository.saveProvisionalFingerprint(
+                                                    fingerprint = genRes.fingerprint,
+                                                    sourcePartialSha256 = linkMeta.partialSha256,
+                                                    originalSizeBytes = linkMeta.sizeBytes,
+                                                    processedDurationSec = genRes.processedDurationSec,
+                                                    truncatedToSrafV1Limit = genRes.truncatedToSrafV1Limit,
+                                                )
+                                            }
+                                            if (provSave is SrafValidationResult.Valid) {
+                                                provisionalFingerprintReady = true
+                                                acousticIndexIds = acousticIndexRepository.listStoredIndices().map { it.contentId }.toSet()
+                                                acousticIndexRepository.findByPartialSha256(linkMeta.partialSha256)?.let { entry ->
+                                                    srafCoverageNote = AcousticIndexRepository.formatCoverageSummaryEs(entry)
+                                                }
+                                            }
+                                        }
+                                        is FingerprintGenerationResult.Failure -> {
+                                            // No bloquea la generación del guion; se registra diagnóstico estructurado
+                                            val fpReport = ProcessingErrorClassifier.classify(
+                                                error = RuntimeException(genRes.code + ": " + genRes.reasonEs),
+                                                stage = ProcessingStage.GENERATING_FINGERPRINT,
+                                                originalSizeBytes = mediaInspection.sizeBytes,
+                                                containerMime = mediaInspection.containerMime,
+                                                videoCodec = mediaInspection.videoMime,
+                                                audioCodec = mediaInspection.audioMime,
+                                            )
+                                            repository.saveLastErrorLog(fpReport.toTechnicalLogString())
+                                        }
+                                        FingerprintGenerationResult.Cancelled -> Unit
+                                    }
+                                }
+                            }
+
+                            // 2) Preparar proxy ligero 480p / 1 fps en Android ANTES de subir a Render
+                            loadingPercent = 21
+                            loadingMessage = "Preparando proxy de análisis (480p)..."
+                            val proxyResult = runCatching {
+                                LocalProxyTranscoder.transcodeToProxy(
+                                    context = applicationContext,
+                                    videoUri = s.localVideoUri,
+                                    inspection = mediaInspection,
+                                    jobToken = "local_${s.attempt}_${linkMeta.partialSha256.take(8)}",
+                                    onProgress = { pct ->
+                                        loadingPercent = (21 + (pct * 0.14f).toInt()).coerceIn(21, 35)
+                                    },
+                                )
+                            }
+
+                            val proxyOutcome = proxyResult.getOrElse { err ->
+                                val report = ProcessingErrorClassifier.classify(
+                                    error = err,
+                                    stage = ProcessingStage.PREPARING_PROXY,
+                                    originalSizeBytes = mediaInspection.sizeBytes,
+                                    containerMime = mediaInspection.containerMime,
+                                    videoCodec = mediaInspection.videoMime,
+                                    audioCodec = mediaInspection.audioMime,
+                                )
+                                val srafNote = if (provisionalFingerprintReady) {
+                                    "\n\nTu huella acústica (.sraf) local ya quedó guardada en el dispositivo ($srafCoverageNote)."
+                                } else {
+                                    ""
+                                }
+                                loadingError = report.userMessageEs + srafNote
+                                val techLog = report.toTechnicalLogString()
+                                lastErrorLog = techLog
+                                repository.saveLastErrorLog(techLog)
+                                return@LaunchedEffect
+                            }
+
+                            // 3) Subir el proxy ligero (<= 80 MB) y generar guion con Gemini
                             val res = backendClient.uploadLocalVideoAndGenerate(
                                 context = applicationContext,
                                 baseUrl = serverUrl,
@@ -667,6 +848,8 @@ class MainActivity : ComponentActivity() {
                                 displayName = s.displayName,
                                 mode = s.mode,
                                 optionalFreeApiKey = apiKey,
+                                proxyFileOverride = proxyOutcome.proxyFile,
+                                mediaInspection = mediaInspection,
                                 onJobCreated = { jobId -> activeRemoteJobId = jobId },
                                 onProgress = { pct, msg, liveSum ->
                                     loadingPercent = pct
@@ -676,33 +859,66 @@ class MainActivity : ComponentActivity() {
                             )
                             activeRemoteJobId = null
                             res.onSuccess { downloaded ->
-                                val linkMeta = repository.inspectLocalVideoMetadata(
-                                    uri = s.localVideoUri,
-                                    displayNameFallback = s.displayName,
-                                    hasPersistablePermission = selectedLocalHasPersistablePerm,
-                                )
                                 repository.saveLocalVideoLink(downloaded.directory, linkMeta)
+
+                                // 4) Vincular la huella provisional ya generada con el manifest definitivo (sin duplicar)
+                                if (provisionalFingerprintReady) {
+                                    loadingPercent = 99
+                                    loadingMessage = "Vinculando huella acústica y guion..."
+                                    val linkRes = withContext(Dispatchers.IO) {
+                                        acousticIndexRepository.linkProvisionalFingerprintToManifest(
+                                            sourcePartialSha256 = linkMeta.partialSha256,
+                                            manifest = downloaded.manifest,
+                                        )
+                                    }
+                                    acousticIndexIds = acousticIndexRepository.listStoredIndices().map { it.contentId }.toSet()
+                                    statusMessage = when (linkRes) {
+                                        is SrafValidationResult.Valid ->
+                                            if (srafCoverageNote.isNotBlank()) {
+                                                "Guion y huella acústica (.sraf) guardados ($srafCoverageNote)."
+                                            } else {
+                                                "Guion y huella acústica (.sraf) guardados en tu biblioteca local."
+                                            }
+                                        is SrafValidationResult.Invalid ->
+                                            "Guion guardado. La huella local se conservó sin vincular: ${linkRes.reasonEs}"
+                                    }
+                                }
+
                                 packages = repository.listInstalledPackages()
                                 loadingPercent = 100
+                                loadingMessage = "Finalizado"
                                 if (downloaded.manifest.summary.isNotBlank()) {
                                     loadingLiveSummary = downloaded.manifest.summary
                                 }
                                 sendVideoReadyNotification(downloaded.manifest.title)
                                 readyPackageForPlayer = downloaded
                             }.onFailure { err ->
-                                val userMsg = (err as? UserFacingNetworkException)?.userMessage
-                                    ?: BackendClient.formatNetworkError(err)
-                                val techMsg = (err as? UserFacingNetworkException)?.technicalDetail
-                                    ?: (err.message ?: err.toString())
-                                loadingError = userMsg
-                                lastErrorLog = techMsg
-                                repository.saveLastErrorLog(techMsg)
+                                val report = (err as? StructuredProcessingException)?.report
+                                    ?: ProcessingErrorClassifier.classify(
+                                        error = err,
+                                        stage = ProcessingStage.ANALYZING_GEMINI,
+                                        originalSizeBytes = mediaInspection.sizeBytes,
+                                        proxySizeBytes = proxyOutcome.proxySizeBytes,
+                                        containerMime = mediaInspection.containerMime,
+                                        videoCodec = mediaInspection.videoMime,
+                                        audioCodec = mediaInspection.audioMime,
+                                    )
+                                val srafNote = if (provisionalFingerprintReady) {
+                                    "\n\nTu huella acústica (.sraf) local ya quedó guardada en el dispositivo ($srafCoverageNote)."
+                                } else {
+                                    ""
+                                }
+                                loadingError = report.userMessageEs + srafNote
+                                val techLog = report.toTechnicalLogString()
+                                lastErrorLog = techLog
+                                repository.saveLastErrorLog(techLog)
                             }
                         }
 
                         LoadingScreen(
                             videoId = s.displayName,
                             progressPercent = loadingPercent,
+                            stageMessage = loadingMessage,
                             liveSummary = loadingLiveSummary,
                             isDownloadReady = readyPackageForPlayer != null,
                             autoReadSummary = autoReadSummary,
@@ -761,7 +977,10 @@ class MainActivity : ComponentActivity() {
                             onToggleExtendedAd = { enabled ->
                                 repository.savePackageExtendedAdEnabled(posKey, enabled)
                             },
-                            onBack = { screen = ScreenState.Home },
+                            onBack = {
+                            acousticIndexIds = acousticIndexRepository.listStoredIndices().map { it.contentId }.toSet()
+                            screen = ScreenState.Home
+                        },
                             onAttachOverlayFolder = { importFolderLauncher.launch(null) },
                             onFetchOrGenerateFromServer = { videoId, mode ->
                                 loadingPercent = 0

@@ -85,6 +85,7 @@ fun LoadingScreen(
     onCancel: () -> Unit,
     onRetry: () -> Unit,
     onOpenOriginalAnyway: () -> Unit,
+    stageMessage: String = "",
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -278,6 +279,15 @@ fun LoadingScreen(
                         contentDescription = "Barra de progreso al $clampedPct por ciento"
                     },
             )
+
+            if (stageMessage.isNotBlank() && errorMessage == null) {
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = stageMessage,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = TextPrimary,
+                )
+            }
 
             if (etaText.isNotBlank()) {
                 Spacer(Modifier.height(12.dp))

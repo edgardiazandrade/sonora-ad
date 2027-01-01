@@ -100,7 +100,13 @@ import com.animedubad.player.data.ExtendedAdPlaybackPolicy
 import com.animedubad.player.data.InstalledOverlayPackage
 import com.animedubad.player.player.AudioPlaybackService
 import com.animedubad.player.player.BackgroundAudioMode
+import com.animedubad.player.player.EmbeddedYouTubePlaybackClock
+import com.animedubad.player.player.ExoPlayerPlaybackClock
+import com.animedubad.player.player.ManualAudioOnlyPlaybackClock
 import com.animedubad.player.player.OverlaySyncController
+import com.animedubad.player.player.PlaybackSessionCoordinator
+import com.animedubad.player.player.PlaybackSyncMode
+import com.animedubad.player.player.YouTubePlaybackState
 import com.animedubad.player.ui.theme.BgDeepNight
 import com.animedubad.player.ui.theme.BorderSubtle
 import com.animedubad.player.ui.theme.LavenderPrimary
@@ -217,6 +223,14 @@ fun PlayerScreen(
 
     val latestLocalPlayer by rememberUpdatedState(localVideoPlayer)
     val latestYtPlayer by rememberUpdatedState(ytPlayerRef)
+    val latestManualAudioOnlyMode by rememberUpdatedState(manualAudioOnlyMode)
+    var activeSessionId by remember { mutableLongStateOf(0L) }
+    var localSessionId by remember { mutableLongStateOf(0L) }
+    var youtubeSessionId by remember { mutableLongStateOf(0L) }
+    val latestActiveSessionId by rememberUpdatedState(activeSessionId)
+    val latestLocalSessionId by rememberUpdatedState(localSessionId)
+    val latestYoutubeSessionId by rememberUpdatedState(youtubeSessionId)
+    var coordinatorRef by remember { mutableStateOf<PlaybackSessionCoordinator?>(null) }
 
     val syncController = remember {
         OverlaySyncController(
@@ -226,22 +240,30 @@ fun PlayerScreen(
                 latestLocalPlayer?.volume = volumePercent / 100f
             },
             onRequestVideoPause = {
-                if (manualAudioOnlyMode) {
+                val handled = coordinatorRef?.setPlaying(latestActiveSessionId, false) == true
+                if (latestManualAudioOnlyMode || (handled && latestYoutubeSessionId != 0L)) {
                     isPlaying = false
-                } else {
+                }
+                if (!handled && !latestManualAudioOnlyMode) {
                     latestYtPlayer?.pause()
                     latestLocalPlayer?.pause()
                 }
             },
             onRequestVideoResume = {
-                if (manualAudioOnlyMode) {
+                val handled = coordinatorRef?.setPlaying(latestActiveSessionId, true) == true
+                if (latestManualAudioOnlyMode || (handled && latestYoutubeSessionId != 0L)) {
                     isPlaying = true
-                } else {
+                }
+                if (!handled && !latestManualAudioOnlyMode) {
                     latestYtPlayer?.play()
                     latestLocalPlayer?.play()
                 }
             },
         )
+    }
+
+    val sessionCoordinator = remember(syncController) {
+        PlaybackSessionCoordinator(syncController).also { coordinatorRef = it }
     }
 
     LaunchedEffect(adVoiceName, maleVoiceName, femaleVoiceName, extraVoiceName, ttsBaseSpeed, extendedAdEnabled) {
@@ -271,41 +293,102 @@ fun PlayerScreen(
         }
     }
 
-    // Reloj para modo solo audio (respaldo Error 150/101 de YouTube):
-    // Usa la posición REAL de ExoPlayer cuando hay pista de audio pre-generada;
-    // en modo guion TTS independiente usa elapsedRealtime y aclara que NO hay sincronización con YouTube externo.
-    LaunchedEffect(manualAudioOnlyMode, isPlaying, selectedTrack) {
-        if (manualAudioOnlyMode) {
-            syncController.onVideoStateChanged(isPlaying)
-            val useRealAudioClock = !selectedTrack.startsWith("tts_") && selectedTrack != "original"
-            var lastWallMs = SystemClock.elapsedRealtime()
-            while (manualAudioOnlyMode && isPlaying) {
-                delay(200L)
-                if (useRealAudioClock) {
-                    val realSec = syncController.audioPlayer.currentPosition / 1000f
-                    currentSecond = realSec
-                    syncController.onVideoTimeUpdate(realSec)
-                } else {
-                    val nowMs = SystemClock.elapsedRealtime()
-                    val deltaSec = ((nowMs - lastWallMs).coerceIn(0L, 1000L)) / 1000f
-                    lastWallMs = nowMs
-                    currentSecond += deltaSec
-                    syncController.onVideoTimeUpdate(currentSecond)
-                }
-            }
-        }
+    // Coordinación única de reloj de sesión:
+    // Garantiza que nunca existan dos fuentes de tiempo activas simultáneamente
+    // (corrige la superposición entre ExoPlayer local y modo Solo Audio).
+    val activeSyncMode = when {
+        manualAudioOnlyMode -> PlaybackSyncMode.MANUAL_AUDIO_ONLY
+        localVideoPlayer != null -> PlaybackSyncMode.LOCAL_EXOPLAYER
+        youtubeVideoId != null -> PlaybackSyncMode.EMBEDDED_YOUTUBE
+        else -> PlaybackSyncMode.MANUAL_AUDIO_ONLY
     }
 
-    // Reloj de sincronización para video local
-    LaunchedEffect(localVideoPlayer) {
-        if (localVideoPlayer != null) {
-            while (true) {
-                val sec = localVideoPlayer.currentPosition / 1000f
-                currentSecond = sec
-                isPlaying = localVideoPlayer.isPlaying
-                syncController.onVideoStateChanged(localVideoPlayer.isPlaying)
-                syncController.onVideoTimeUpdate(sec)
-                delay(200L)
+    LaunchedEffect(activeSyncMode, localVideoPlayer, localVideoUri, youtubeVideoId, selectedTrack) {
+        when (activeSyncMode) {
+            PlaybackSyncMode.LOCAL_EXOPLAYER -> {
+                val player = localVideoPlayer ?: return@LaunchedEffect
+                val sourceKey = "local:${localVideoUri?.toString().orEmpty()}@${System.identityHashCode(player)}"
+                val clock = ExoPlayerPlaybackClock(player = player, sourceKey = sourceKey)
+                val activation = sessionCoordinator.activateSession(
+                    clock = clock,
+                    sourceKey = sourceKey,
+                    preservePositionMs = player.currentPosition.coerceAtLeast(0L),
+                )
+                if (!activation.accepted) return@LaunchedEffect
+                activeSessionId = activation.sessionId
+                localSessionId = activation.sessionId
+                youtubeSessionId = 0L
+
+                while (true) {
+                    val snap = sessionCoordinator.dispatchTick(activation.sessionId) ?: break
+                    currentSecond = snap.positionSec
+                    isPlaying = snap.isAdvancing
+                    delay(200L)
+                }
+            }
+
+            PlaybackSyncMode.EMBEDDED_YOUTUBE -> {
+                val sourceKey = "youtube:${youtubeVideoId.orEmpty()}"
+                val clock = EmbeddedYouTubePlaybackClock(
+                    initialPositionMs = (currentSecond * 1000f).toLong().coerceAtLeast(0L),
+                    onSeekYouTubeSec = { sec -> latestYtPlayer?.seekTo(sec) },
+                    onSetYouTubePlaying = { play ->
+                        if (play) latestYtPlayer?.play() else latestYtPlayer?.pause()
+                    },
+                    videoId = youtubeVideoId.orEmpty(),
+                    monotonicTimeMsProvider = { SystemClock.elapsedRealtime() },
+                )
+                val activation = sessionCoordinator.activateSession(
+                    clock = clock,
+                    sourceKey = sourceKey,
+                    preservePositionMs = (currentSecond * 1000f).toLong().coerceAtLeast(0L),
+                )
+                if (!activation.accepted) return@LaunchedEffect
+                activeSessionId = activation.sessionId
+                youtubeSessionId = activation.sessionId
+                localSessionId = 0L
+            }
+
+            PlaybackSyncMode.MANUAL_AUDIO_ONLY -> {
+                // Asegurar que ningún reproductor de video siga corriendo en segundo plano
+                localVideoPlayer?.pause()
+                latestYtPlayer?.pause()
+
+                val useRealAudioClock = !selectedTrack.startsWith("tts_") && selectedTrack != "original"
+                val startMs = (currentSecond * 1000f).toLong().coerceAtLeast(0L)
+                val clock = ManualAudioOnlyPlaybackClock(
+                    initialPositionMs = startMs,
+                    audioPlayerPositionProviderMs = {
+                        if (useRealAudioClock) syncController.audioPlayer.currentPosition.coerceAtLeast(0L) else null
+                    },
+                    onSeekAudioPlayerMs = { ms ->
+                        if (useRealAudioClock) syncController.audioPlayer.seekTo(ms)
+                    },
+                    monotonicTimeMsProvider = { SystemClock.elapsedRealtime() },
+                )
+                clock.setPlaying(isPlaying)
+                val activation = sessionCoordinator.activateSession(
+                    clock = clock,
+                    sourceKey = "manual_audio:$selectedTrack",
+                    preservePositionMs = startMs,
+                )
+                if (!activation.accepted) return@LaunchedEffect
+                activeSessionId = activation.sessionId
+                localSessionId = 0L
+                youtubeSessionId = 0L
+                sessionCoordinator.dispatchReportedState(activation.sessionId, isPlaying)
+
+                while (true) {
+                    if (clock.isAdvancing) {
+                        val snap = sessionCoordinator.dispatchTick(activation.sessionId) ?: break
+                        currentSecond = snap.positionSec
+                    }
+                    delay(200L)
+                }
+            }
+
+            PlaybackSyncMode.EXTERNAL_ACOUSTIC -> {
+                // Reservado arquitectónicamente (Fase 16E.1 no activa captura acústica)
             }
         }
     }
@@ -313,33 +396,43 @@ fun PlayerScreen(
     fun seekToSecond(targetSec: Float) {
         val safeSec = targetSec.coerceAtLeast(0f)
         currentSecond = safeSec
-        if (!manualAudioOnlyMode) {
-            ytPlayerRef?.seekTo(safeSec)
-            localVideoPlayer?.seekTo((safeSec * 1000f).toLong())
-        }
-        syncController.onVideoTimeUpdate(safeSec)
+        sessionCoordinator.seekTo(activeSessionId, (safeSec * 1000f).toLong())
         onSavePosition(safeSec)
     }
 
     fun togglePlayPause() {
-        if (manualAudioOnlyMode) {
-            isPlaying = !isPlaying
-            syncController.onVideoStateChanged(isPlaying)
+        if (activeSyncMode == PlaybackSyncMode.EMBEDDED_YOUTUBE) {
+            val appliedPlaying = sessionCoordinator.togglePlayPause(activeSessionId)
+            if (appliedPlaying != null) {
+                isPlaying = appliedPlaying
+            }
             return
         }
-        if (isPlaying) {
-            ytPlayerRef?.pause()
-            localVideoPlayer?.pause()
-        } else {
-            ytPlayerRef?.play()
-            localVideoPlayer?.play()
+        val nextPlaying = !isPlaying
+        if (manualAudioOnlyMode) {
+            isPlaying = nextPlaying
         }
+        sessionCoordinator.setPlaying(activeSessionId, nextPlaying)
+    }
+
+    fun requestExplicitPlaying(playing: Boolean) {
+        if (activeSyncMode == PlaybackSyncMode.EMBEDDED_YOUTUBE) {
+            if (sessionCoordinator.setPlaying(activeSessionId, playing)) {
+                isPlaying = playing
+            }
+            return
+        }
+        if (manualAudioOnlyMode) {
+            isPlaying = playing
+        }
+        sessionCoordinator.setPlaying(activeSessionId, playing)
     }
 
     fun restartFromBeginning() {
         resumeBanner = null
-        syncController.restartFromBeginning()
-        seekToSecond(0f)
+        currentSecond = 0f
+        sessionCoordinator.restartFromBeginning(activeSessionId)
+        onSavePosition(0f)
         if (!isPlaying) {
             togglePlayPause()
         }
@@ -350,11 +443,19 @@ fun PlayerScreen(
         MediaSession(context, "AudioDubAD_PlayerSession").apply {
             setCallback(object : MediaSession.Callback() {
                 override fun onPlay() {
-                    if (!isPlaying) togglePlayPause()
+                    if (latestYoutubeSessionId != 0L) {
+                        requestExplicitPlaying(true)
+                    } else if (!isPlaying) {
+                        togglePlayPause()
+                    }
                 }
 
                 override fun onPause() {
-                    if (isPlaying) togglePlayPause()
+                    if (latestYoutubeSessionId != 0L) {
+                        requestExplicitPlaying(false)
+                    } else if (isPlaying) {
+                        togglePlayPause()
+                    }
                 }
 
                 override fun onRewind() {
@@ -400,13 +501,20 @@ fun PlayerScreen(
         localPlayerError = null
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playingNow: Boolean) {
-                isPlaying = playingNow
-                syncController.onVideoStateChanged(playingNow)
+                val sid = latestLocalSessionId
+                if (sid != 0L && sessionCoordinator.dispatchReportedState(sid, playingNow)) {
+                    isPlaying = playingNow
+                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                val sid = latestLocalSessionId
                 isPlaying = false
-                syncController.onVideoStateChanged(false)
+                if (sid != 0L) {
+                    sessionCoordinator.dispatchReportedState(sid, false)
+                } else {
+                    syncController.onVideoStateChanged(false)
+                }
                 localPlayerError = "No se pudo abrir el video original. Puede haber sido movido, eliminado o perdió permisos de lectura. " +
                     "Tus audios y guion siguen guardados; usa 'Volver a vincular video'."
             }
@@ -449,8 +557,16 @@ fun PlayerScreen(
                 Lifecycle.Event.ON_STOP -> {
                     isAppInForeground = false
                     if (!manualAudioOnlyMode && isPlaying) {
-                        ytPlayerRef?.pause()
-                        localVideoPlayer?.pause()
+                        if (latestYoutubeSessionId != 0L) {
+                            if (sessionCoordinator.setPlaying(latestYoutubeSessionId, false)) {
+                                isPlaying = false
+                            } else {
+                                ytPlayerRef?.pause()
+                            }
+                        } else {
+                            ytPlayerRef?.pause()
+                            localVideoPlayer?.pause()
+                        }
                     }
                 }
                 else -> Unit
@@ -475,7 +591,9 @@ fun PlayerScreen(
             AudioPlaybackService.onForward10 = { seekToSecond(currentSecond + 10f) }
             AudioPlaybackService.onStopPlayback = {
                 isPlaying = false
-                syncController.onVideoStateChanged(false)
+                if (!sessionCoordinator.setPlaying(latestActiveSessionId, false)) {
+                    syncController.onVideoStateChanged(false)
+                }
                 syncController.abandonAudioFocus()
             }
             AudioPlaybackService.startOrUpdate(context, titleText, isPlaying = true)
@@ -497,6 +615,7 @@ fun PlayerScreen(
             AudioPlaybackService.stop(context)
             mediaSession.isActive = false
             mediaSession.release()
+            sessionCoordinator.release()
             syncController.release()
         }
     }
@@ -579,17 +698,31 @@ fun PlayerScreen(
                                     }
 
                                     override fun onCurrentSecond(youTubePlayer: YouTubePlayer, second: Float) {
-                                        currentSecond = second
-                                        syncController.onVideoTimeUpdate(second)
+                                        val sid = latestYoutubeSessionId
+                                        if (sid != 0L && sessionCoordinator.dispatchReportedTime(sid, (second * 1000f).toLong())) {
+                                            currentSecond = second
+                                        }
                                     }
 
                                     override fun onStateChange(
                                         youTubePlayer: YouTubePlayer,
                                         state: PlayerConstants.PlayerState,
                                     ) {
-                                        val playingNow = state == PlayerConstants.PlayerState.PLAYING
-                                        isPlaying = playingNow
-                                        syncController.onVideoStateChanged(playingNow)
+                                        val sid = latestYoutubeSessionId
+                                        if (sid == 0L) return
+                                        val mapped = when (state) {
+                                            PlayerConstants.PlayerState.PLAYING -> YouTubePlaybackState.PLAYING
+                                            PlayerConstants.PlayerState.PAUSED -> YouTubePlaybackState.PAUSED
+                                            PlayerConstants.PlayerState.BUFFERING -> YouTubePlaybackState.BUFFERING
+                                            PlayerConstants.PlayerState.ENDED -> YouTubePlaybackState.ENDED
+                                            PlayerConstants.PlayerState.UNSTARTED -> YouTubePlaybackState.UNSTARTED
+                                            PlayerConstants.PlayerState.VIDEO_CUED -> YouTubePlaybackState.VIDEO_CUED
+                                            PlayerConstants.PlayerState.UNKNOWN -> YouTubePlaybackState.UNKNOWN
+                                        }
+                                        val effectivePlaying = sessionCoordinator.dispatchReportedYouTubeState(sid, mapped)
+                                        if (effectivePlaying != null) {
+                                            isPlaying = effectivePlaying
+                                        }
                                     }
 
                                     override fun onError(
@@ -703,7 +836,6 @@ fun PlayerScreen(
                                             manualAudioOnlyMode = true
                                             localPlayerError = null
                                             isPlaying = true
-                                            syncController.onVideoStateChanged(true)
                                         },
                                         shape = RoundedCornerShape(22.dp),
                                         modifier = Modifier.fillMaxWidth(),
@@ -780,7 +912,6 @@ fun PlayerScreen(
                                                 manualAudioOnlyMode = !manualAudioOnlyMode
                                                 if (manualAudioOnlyMode) {
                                                     isPlaying = true
-                                                    syncController.onVideoStateChanged(true)
                                                 }
                                             },
                                             shape = RoundedCornerShape(16.dp),

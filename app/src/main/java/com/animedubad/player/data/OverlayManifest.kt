@@ -42,6 +42,34 @@ data class ScriptSegment(
 )
 
 @Serializable
+data class ManifestGroundingSource(
+    val url: String = "",
+    val title: String = "",
+    val domain: String = "",
+)
+
+@Serializable
+data class ManifestIdentificationMetadata(
+    @SerialName("original_filename") val originalFilename: String = "",
+    @SerialName("detected_title") val detectedTitle: String? = null,
+    @SerialName("canonical_title") val canonicalTitle: String? = null,
+    @SerialName("original_title") val originalTitle: String? = null,
+    @SerialName("localized_title") val localizedTitle: String? = null,
+    @SerialName("release_year") val releaseYear: Int? = null,
+    @SerialName("media_type") val mediaType: String = "unknown",
+    @SerialName("season_number") val seasonNumber: Int? = null,
+    @SerialName("episode_number") val episodeNumber: Int? = null,
+    @SerialName("episode_title") val episodeTitle: String? = null,
+    val aliases: List<String> = emptyList(),
+    @SerialName("identification_status") val identificationStatus: String = "UNRESOLVED",
+    val confidence: Double = 0.0,
+    @SerialName("verification_method") val verificationMethod: String = "NONE",
+    val sources: List<ManifestGroundingSource> = emptyList(),
+    @SerialName("identified_at") val identifiedAt: String? = null,
+    @SerialName("schema_version") val schemaVersion: Int = 1,
+)
+
+@Serializable
 data class OverlayManifest(
     @SerialName("schema_version") val schemaVersion: Int = 1,
     @SerialName("source_type") val sourceType: String = "youtube",
@@ -63,6 +91,7 @@ data class OverlayManifest(
     val episode: Int? = null,
     val year: Int? = null,
     val edition: String? = null,
+    val identification: ManifestIdentificationMetadata? = null,
 ) {
     fun duckingForTrack(trackKey: String): List<DuckingRegion> {
         return duckingByTrack[trackKey] ?: duckingRegions

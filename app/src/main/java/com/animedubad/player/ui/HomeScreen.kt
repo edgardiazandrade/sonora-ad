@@ -183,6 +183,7 @@ fun HomeScreen(
     initialAutoReadSummary: Boolean,
     lastErrorLog: String,
     availableUpdate: AppUpdateInfo? = null,
+    acousticIndexIds: Set<String> = emptySet(),
     onOpenUpdateDownload: (String) -> Unit = {},
     onProcessYouTube: (videoId: String, mode: String) -> Unit,
     onPickLocalVideo: () -> Unit,
@@ -193,6 +194,7 @@ fun HomeScreen(
     onLoadMoreCatalog: () -> Unit,
     onDownloadCatalogScript: (CatalogItem) -> Unit,
     onOpenPackage: (InstalledOverlayPackage) -> Unit,
+    onOpenExternalSync: (InstalledOverlayPackage?) -> Unit = {},
     onDeletePackage: (InstalledOverlayPackage) -> Unit,
     onUnlinkLocalVideo: (InstalledOverlayPackage) -> Unit = {},
     onRelinkLocalVideo: (InstalledOverlayPackage) -> Unit = {},
@@ -646,6 +648,7 @@ fun HomeScreen(
                         items(combinedEntries, key = { it.videoId }) { entry ->
                             LibraryEntryCard(
                                 entry = entry,
+                                hasAcousticFingerprint = entry.videoId in acousticIndexIds,
                                 onOpenDetail = { selectedEntryForDetail = entry },
                                 onManageDelete = { pkg ->
                                     if (pkg.manifest.sourceType == "local") {
@@ -711,6 +714,50 @@ fun HomeScreen(
                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
                         color = LavenderPrimary,
                     )
+                    if (localPkg != null) {
+                        val hasSraf = entry.videoId in acousticIndexIds
+                        Text(
+                            text = if (hasSraf) {
+                                "Recursos guardados: Guion + huella acústica (.sraf) lista para pantalla externa."
+                            } else {
+                                "Recursos guardados: Solo guion (sin huella acústica .sraf)."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (hasSraf) LavenderPrimary else TextSecondary,
+                        )
+                        localPkg.manifest.identification?.let { ident ->
+                            val statusEs = when (ident.identificationStatus.uppercase()) {
+                                "VERIFIED" -> "Verificado"
+                                "USER_CONFIRMED" -> "Confirmado por usuario"
+                                "PROBABLE" -> "Probable"
+                                "AMBIGUOUS" -> "Ambiguo"
+                                else -> "Sin homologar"
+                            }
+                            val displayName = ident.canonicalTitle?.takeIf { it.isNotBlank() }
+                                ?: ident.originalFilename.takeIf { it.isNotBlank() }
+                                ?: entry.title
+                            val extras = buildList {
+                                ident.releaseYear?.let { add(it.toString()) }
+                                if (ident.seasonNumber != null || ident.episodeNumber != null) {
+                                    add("T${ident.seasonNumber ?: "?"}E${ident.episodeNumber ?: "?"}")
+                                }
+                                if (ident.verificationMethod.isNotBlank() && ident.verificationMethod != "NONE") {
+                                    val methodLabel = when (ident.verificationMethod.uppercase()) {
+                                        "GOOGLE_SEARCH_GROUNDING" -> "Verificación web"
+                                        "LOCAL_METADATA" -> "Metadatos locales"
+                                        "USER_MANUAL" -> "Confirmación manual"
+                                        else -> ident.verificationMethod
+                                    }
+                                    add(methodLabel)
+                                }
+                            }.joinToString(" · ")
+                            Text(
+                                text = "Identificación ($statusEs): $displayName" + if (extras.isNotBlank()) " · $extras" else "",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary,
+                            )
+                        }
+                    }
                     val summary = localPkg?.manifest?.summary.orEmpty().trim()
                     if (summary.isNotBlank()) {
                         HorizontalDivider(color = BorderSubtle)
@@ -742,6 +789,16 @@ fun HomeScreen(
                         }
                     }
                     if (localPkg != null) {
+                        OutlinedButton(
+                            onClick = {
+                                selectedEntryForDetail = null
+                                onOpenExternalSync(localPkg)
+                            },
+                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Sincronizar con pantalla externa (TV)", color = LavenderPrimary)
+                        }
                         OutlinedButton(
                             onClick = {
                                 selectedEntryForDetail = null
@@ -980,11 +1037,17 @@ fun HomeScreen(
 @Composable
 private fun LibraryEntryCard(
     entry: LibraryEntryUi,
+    hasAcousticFingerprint: Boolean = false,
     onOpenDetail: () -> Unit,
     onManageDelete: (InstalledOverlayPackage) -> Unit,
 ) {
     val metaLine = entry.metadataLine()
-    val availLine = entry.availabilityLine()
+    val baseAvail = entry.availabilityLine()
+    val availLine = if (hasAcousticFingerprint && entry.localPackage != null) {
+        "$baseAvail · Guion + huella acústica (.sraf)"
+    } else {
+        baseAvail
+    }
     val cardA11yLabel = LibraryPresentationFormatter.cardAccessibilityLabel(
         title = entry.title,
         metadataLine = metaLine,

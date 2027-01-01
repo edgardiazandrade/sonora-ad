@@ -306,6 +306,9 @@ class BackendClient(private val repository: OverlayRepository) {
         }
 
         fun formatNetworkError(error: Throwable): String {
+            if (error is StructuredProcessingException) {
+                return error.report.userMessageEs
+            }
             if (error is UserFacingNetworkException) {
                 return error.userMessage
             }
@@ -324,32 +327,22 @@ class BackendClient(private val repository: OverlayRepository) {
             ) {
                 return "Este video tiene restricciones de acceso o no está disponible públicamente en YouTube."
             }
-            return when (error) {
-                is UnknownHostException ->
-                    "No se pudo encontrar el servidor en Internet. " +
-                        "Verifica tu conexión Wi-Fi o datos móviles y que la app tenga permiso de acceso a red."
-                is SocketTimeoutException ->
-                    "El servidor tardó demasiado en responder. Si el servidor en la nube estaba en reposo, " +
-                        "intenta de nuevo en unos segundos."
-                is SSLException ->
-                    "Error de seguridad TLS/HTTPS al conectar con el servidor. Verifica la fecha/hora de tu teléfono y tu red."
-                is ConnectException ->
-                    "No se pudo establecer conexión con el servidor. Intenta nuevamente en unos segundos."
-                else -> {
-                    val looksTechnical = raw.isBlank() ||
-                        low.contains("runtimeerror") ||
-                        low.contains("traceback") ||
-                        low.contains("exception") ||
-                        low.contains("file \"") ||
-                        low.contains("/app/") ||
-                        low.contains("c:\\") ||
-                        low.contains("[yt-dlp:")
-                    if (looksTechnical) {
-                        "Ocurrió un error al preparar el audio. Intenta nuevamente más tarde o consulta el registro técnico en Ajustes."
-                    } else {
-                        raw
-                    }
-                }
+            val looksTechnical = raw.isBlank() ||
+                low.contains("runtimeerror") ||
+                low.contains("traceback") ||
+                low.contains("exception") ||
+                low.contains("file \"") ||
+                low.contains("/app/") ||
+                low.contains("c:\\") ||
+                low.contains("[yt-dlp:")
+            val classified = ProcessingErrorClassifier.classify(error)
+            if (classified.code != ProcessingErrorCode.UNKNOWN_ERROR) {
+                return classified.userMessageEs
+            }
+            return if (looksTechnical) {
+                "Ocurrió un error técnico durante el procesamiento. Intenta nuevamente más tarde o consulta el registro técnico en Ajustes."
+            } else {
+                raw
             }
         }
     }
@@ -630,111 +623,158 @@ class BackendClient(private val repository: OverlayRepository) {
         displayName: String,
         mode: String = "both",
         optionalFreeApiKey: String? = null,
+        proxyFileOverride: File? = null,
+        mediaInspection: LocalMediaInspection? = null,
         onJobCreated: (String) -> Unit = {},
         onProgress: (percent: Int, message: String, liveSummary: String) -> Unit,
     ): Result<InstalledOverlayPackage> = withContext(Dispatchers.IO) {
+        val startedMs = System.currentTimeMillis()
+        var currentStage = ProcessingStage.UPLOADING_PROXY
+        var createdJobId: String? = null
+        val proxyBytes = proxyFileOverride?.length()
         runCatching {
             val base = normalizeAndValidateBaseUrl(baseUrl)
-            onProgress(6, "Verificando conexión con el servidor...", "")
-            // Despertar instancia en reposo (Render Free) y asegurar credenciales válidas antes de transmitir el video
+            if (proxyFileOverride != null) {
+                val guardErr = ProxyCacheManager.validateProxyReadyForUpload(proxyFileOverride)
+                if (guardErr != null) {
+                    throw StructuredProcessingException(
+                        guardErr.copy(
+                            originalSizeBytes = mediaInspection?.sizeBytes,
+                            containerMime = mediaInspection?.containerMime,
+                            videoCodec = mediaInspection?.videoMime,
+                            audioCodec = mediaInspection?.audioMime,
+                            elapsedMs = System.currentTimeMillis() - startedMs,
+                        )
+                    )
+                }
+            }
+
+            onProgress(35, "Verificando conexión con el servidor...", "")
+            // Despertar instancia en reposo (Render Free) y asegurar credenciales válidas antes de transmitir
             runCatching {
                 val healthReq = Request.Builder().url("$base/health").get().build()
                 httpClient.newCall(healthReq).execute().use { /* wake-up */ }
             }
             ensureRegisteredCredentials(base)
 
-            onProgress(8, "Enviando video local al servidor para análisis gratuito...", "")
-            val encName = URLEncoder.encode(displayName.ifBlank { "video_local.mp4" }, "UTF-8")
+            val uploadDisplayName = if (proxyFileOverride != null) {
+                val stem = displayName.substringBeforeLast('.').ifBlank { "video_local" }
+                "${stem}_proxy_480p.mp4"
+            } else {
+                displayName.ifBlank { "video_local.mp4" }
+            }
+            onProgress(38, if (proxyFileOverride != null) "Subiendo proxy de análisis (480p)..." else "Subiendo video local al servidor...", "")
+            val encName = URLEncoder.encode(uploadDisplayName, "UTF-8")
             val encMode = URLEncoder.encode(mode, "UTF-8")
             val extParam = if (repository.isExtendedAdEnabled()) "&extended_ad=true" else ""
             val uploadUrl = "$base/jobs/upload?filename=$encName&mode=$encMode$extParam"
 
-            // Consultar tamaño solo para progreso; usar chunked (-1L) si el proveedor SAF no garantiza tamaño exacto
-            // (evita que Content-Length > bytes reales bloquee request.stream() en el servidor al 25%)
-            val afdLength = runCatching {
-                context.contentResolver.openAssetFileDescriptor(videoUri, "r")?.use { it.length } ?: -1L
-            }.getOrDefault(-1L)
-            val cursorSize = runCatching {
-                context.contentResolver.query(
-                    videoUri,
-                    arrayOf(android.provider.OpenableColumns.SIZE),
-                    null,
-                    null,
-                    null,
-                )?.use { cur ->
-                    val idx = cur.getColumnIndex(android.provider.OpenableColumns.SIZE)
-                    if (idx >= 0 && cur.moveToFirst() && !cur.isNull(idx)) cur.getLong(idx) else -1L
-                } ?: -1L
-            }.getOrDefault(-1L)
-            val progressEstimateBytes = when {
-                afdLength > 0L -> afdLength
-                cursorSize > 0L -> cursorSize
-                else -> -1L
-            }
-            // Solo declarar Content-Length explícito cuando ambos coinciden exactamente (o uno es desconocido y el otro es local confiable)
-            val exactContentLength = if (afdLength > 0L && (cursorSize <= 0L || afdLength == cursorSize)) {
-                afdLength
+            val progressEstimateBytes: Long
+            val exactContentLength: Long
+            if (proxyFileOverride != null) {
+                progressEstimateBytes = proxyFileOverride.length()
+                exactContentLength = proxyFileOverride.length()
             } else {
-                -1L
+                val afdLength = runCatching {
+                    context.contentResolver.openAssetFileDescriptor(videoUri, "r")?.use { it.length } ?: -1L
+                }.getOrDefault(-1L)
+                val cursorSize = runCatching {
+                    context.contentResolver.query(
+                        videoUri,
+                        arrayOf(android.provider.OpenableColumns.SIZE),
+                        null,
+                        null,
+                        null,
+                    )?.use { cur ->
+                        val idx = cur.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                        if (idx >= 0 && cur.moveToFirst() && !cur.isNull(idx)) cur.getLong(idx) else -1L
+                    } ?: -1L
+                }.getOrDefault(-1L)
+                progressEstimateBytes = when {
+                    afdLength > 0L -> afdLength
+                    cursorSize > 0L -> cursorSize
+                    else -> -1L
+                }
+                exactContentLength = if (afdLength > 0L && (cursorSize <= 0L || afdLength == cursorSize)) {
+                    afdLength
+                } else {
+                    -1L
+                }
             }
 
             val streamingBody = object : RequestBody() {
                 override fun contentType() = OCTET_MEDIA_TYPE
                 override fun contentLength(): Long = exactContentLength
                 override fun writeTo(sink: BufferedSink) {
-                    context.contentResolver.openInputStream(videoUri)?.use { input ->
+                    val stream = if (proxyFileOverride != null) {
+                        proxyFileOverride.inputStream()
+                    } else {
+                        context.contentResolver.openInputStream(videoUri)
+                    }
+                    stream?.use { input ->
                         val buffer = ByteArray(64 * 1024)
                         var sent = 0L
-                        var lastPct = 8
+                        var lastPct = 38
                         while (true) {
                             val read = input.read(buffer)
                             if (read <= 0) break
                             sink.write(buffer, 0, read)
                             sent += read
                             if (progressEstimateBytes > 0L) {
-                                val pct = (8 + (sent * 16L / progressEstimateBytes)).toInt().coerceIn(8, 24)
+                                val pct = (38 + (sent * 16L / progressEstimateBytes)).toInt().coerceIn(38, 54)
                                 if (pct != lastPct) {
                                     lastPct = pct
-                                    onProgress(pct, "Subiendo video local al servidor...", "")
+                                    onProgress(
+                                        pct,
+                                        if (proxyFileOverride != null) "Subiendo proxy ligero..." else "Subiendo video local al servidor...",
+                                        "",
+                                    )
                                 }
                             }
                         }
                         sink.flush()
-                        onProgress(25, "Video enviado. Esperando confirmación del servidor...", "")
-                    } ?: error("No se pudo abrir el archivo de video seleccionado.")
+                        onProgress(55, "Proxy enviado. Esperando confirmación del servidor...", "")
+                    } ?: error("No se pudo abrir el archivo de video para envío.")
                 }
             }
 
             // Un único reintento automático SOLO en errores transitorios previos al envío (evita duplicar POST /jobs/upload)
-            val respText = LocalTransferRetryPolicy.executeSingleAutoRetry(
-                isIdempotentTransfer = false,
-                onAutoRetry = {
-                    onProgress(8, "Error temporal de conexión. Reintentando envío automáticamente (1/1)...", "")
-                },
-            ) {
-                val req = Request.Builder()
-                    .url(uploadUrl)
-                    .withAuthHeaders(base = base, optionalFreeApiKey = optionalFreeApiKey)
-                    .post(streamingBody)
-                    .build()
-                uploadHttpClient.newCall(req).execute().use { resp ->
-                    val body = resp.body?.string().orEmpty()
-                    if (resp.code == 401) {
-                        repository.clearAuthCredentials()
-                        error("La sesión del servidor caducó durante la carga. Intenta subir el video nuevamente.")
+            val respText = try {
+                LocalTransferRetryPolicy.executeSingleAutoRetry(
+                    isIdempotentTransfer = false,
+                    onAutoRetry = {
+                        onProgress(38, "Error temporal de conexión. Reintentando envío automáticamente (1/1)...", "")
+                    },
+                ) {
+                    val req = Request.Builder()
+                        .url(uploadUrl)
+                        .withAuthHeaders(base = base, optionalFreeApiKey = optionalFreeApiKey)
+                        .post(streamingBody)
+                        .build()
+                    uploadHttpClient.newCall(req).execute().use { resp ->
+                        val body = resp.body?.string().orEmpty()
+                        if (resp.code == 401) {
+                            repository.clearAuthCredentials()
+                            error("La sesión del servidor caducó durante la carga. Intenta subir el video nuevamente.")
+                        }
+                        if (!resp.isSuccessful) {
+                            error("Error del servidor (HTTP ${resp.code}): ${body.take(260)}")
+                        }
+                        body
                     }
-                    if (!resp.isSuccessful) {
-                        error("Error del servidor (HTTP ${resp.code}): ${body.take(220)}")
-                    }
-                    body
                 }
+            } finally {
+                // Eliminar el proxy temporal SOLO después de que OkHttp haya terminado de leerlo
+                ProxyCacheManager.deleteQuietly(proxyFileOverride)
             }
 
+            currentStage = ProcessingStage.ANALYZING_GEMINI
             var job = json.decodeFromString<JobStatusResponse>(respText)
+            createdJobId = job.jobId
             onJobCreated(job.jobId)
             onProgress(
-                job.progressPercent.coerceIn(15, 95),
-                job.progressMessage.ifBlank { "Analizando video local..." },
+                (55 + (job.progressPercent * 0.35f).toInt()).coerceIn(56, 90),
+                job.progressMessage.ifBlank { "Analizando con Gemini..." },
                 job.liveSummary,
             )
 
@@ -748,9 +788,10 @@ class BackendClient(private val repository: OverlayRepository) {
                 if (pollResult.isSuccess) {
                     consecutivePollErrors = 0
                     job = pollResult.getOrThrow()
+                    val mappedPct = (55 + (job.progressPercent * 0.38f).toInt()).coerceIn(56, 93)
                     onProgress(
-                        job.progressPercent.coerceIn(15, 98),
-                        job.progressMessage.ifBlank { "Procesando video local..." },
+                        mappedPct,
+                        job.progressMessage.ifBlank { "Analizando con Gemini..." },
                         job.liveSummary,
                     )
                 } else {
@@ -759,7 +800,7 @@ class BackendClient(private val repository: OverlayRepository) {
                         throw pollResult.exceptionOrNull() ?: IllegalStateException("Se perdió conexión con el servidor.")
                     }
                     onProgress(
-                        job.progressPercent.coerceIn(15, 98),
+                        (55 + (job.progressPercent * 0.38f).toInt()).coerceIn(56, 93),
                         "Reconectando con el servidor ($consecutivePollErrors/6)...",
                         job.liveSummary,
                     )
@@ -773,21 +814,31 @@ class BackendClient(private val repository: OverlayRepository) {
                 error(job.progressMessage.ifBlank { "No se pudo procesar el video local." })
             }
 
-            onProgress(98, "Descargando guion ligero manifest.json...", job.liveSummary)
-            // Un único reintento automático en la descarga del resultado sin reiniciar el procesamiento en Gemini
+            currentStage = ProcessingStage.DOWNLOADING_MANIFEST
+            onProgress(95, "Descargando guion ligero manifest.json...", job.liveSummary)
             val pkg = LocalTransferRetryPolicy.executeSingleAutoRetry(
                 isIdempotentTransfer = true,
                 onAutoRetry = {
-                    onProgress(98, "Error temporal al descargar resultado. Reintentando automáticamente (1/1)...", job.liveSummary)
+                    onProgress(95, "Error temporal al descargar resultado. Reintentando automáticamente (1/1)...", job.liveSummary)
                 },
             ) {
                 downloadYouTubePackage(base, job.videoId).getOrThrow()
             }
-            onProgress(100, "¡Listo! Abriendo reproductor...", pkg.manifest.summary.ifBlank { job.liveSummary })
+            onProgress(98, "Guion recibido correctamente.", pkg.manifest.summary.ifBlank { job.liveSummary })
             pkg
-        }.recoverCatching {
-            val tech = (it as? UserFacingNetworkException)?.technicalDetail ?: (it.message ?: it.toString())
-            throw UserFacingNetworkException(formatNetworkError(it), tech, it)
+        }.recoverCatching { err ->
+            val report = ProcessingErrorClassifier.classify(
+                error = err,
+                stage = currentStage,
+                jobId = createdJobId,
+                originalSizeBytes = mediaInspection?.sizeBytes,
+                proxySizeBytes = proxyBytes,
+                containerMime = mediaInspection?.containerMime,
+                videoCodec = mediaInspection?.videoMime,
+                audioCodec = mediaInspection?.audioMime,
+                elapsedMs = System.currentTimeMillis() - startedMs,
+            )
+            throw StructuredProcessingException(report, err)
         }
     }
 

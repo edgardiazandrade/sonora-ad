@@ -13,8 +13,8 @@ android {
         applicationId = "com.animedubad.player"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.2.6-beta"
+        versionCode = 10
+        versionName = "0.2.7-beta"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -60,9 +60,11 @@ dependencies {
     // Reproductor oficial embebido de YouTube (v13.0.0 corrige Error 153 / Referer de YouTube)
     implementation("com.pierfrancescosoffritti.androidyoutubeplayer:core:13.0.0")
 
-    // Media3 ExoPlayer para pistas ligeras .opus / .m4a y videos locales
+    // Media3 ExoPlayer y Transformer para reproducción y transcodificación hardware a proxy 480p
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
+    implementation("androidx.media3:media3-transformer:1.5.1")
+    implementation("androidx.media3:media3-effect:1.5.1")
 
     // Serialización JSON para manifest.json
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
