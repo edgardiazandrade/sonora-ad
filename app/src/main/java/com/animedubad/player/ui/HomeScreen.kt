@@ -1520,7 +1520,7 @@ private fun FreeApiSettingsDialog(
                 OutlinedTextField(
                     value = apiKey,
                     onValueChange = { apiKey = it },
-                    label = { Text("API de Gemini (opcional)") },
+                    label = { Text("Clave de Gemini para análisis nuevos") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
