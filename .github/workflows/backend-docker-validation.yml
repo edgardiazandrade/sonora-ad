@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   docker-linux-validation:
-    name: Build and test backend in Linux
+    name: Build and test backend in Docker on Linux
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -48,7 +48,7 @@ jobs:
               echo "Checking FFmpeg..."
               ffmpeg -version
               echo "Checking QuickJS..."
-              qjs -e "if (1 + 1 !== 2) throw new Error(\"QuickJS failed\")"
+              qjs -e "if (1 + 1 !== 2) throw new Error(\\"QuickJS failed\\")"
               echo "Checking Node..."
               node --version
               echo "Checking PostgreSQL migrations..."
@@ -57,12 +57,23 @@ jobs:
               echo "Runtime checks passed."
             '
 
-      - name: Run backend test suite inside Docker
+      - name: Run complete backend test suite inside Docker
         run: |
+          # Mount the complete backend tree, not only tests/: several tests
+          # inspect sibling source/configuration files relative to their own path.
+          # The mount is writable only inside this disposable GitHub Actions runner.
           docker run --rm \
-            --volume "${{ github.workspace }}/backend/tests:/tmp/sonora-tests:ro" \
+            --volume "${{ github.workspace }}/backend:/workspace/backend" \
+            --workdir /workspace/backend \
             sonora-ad-backend:phase-3.5i \
-            python -m unittest discover \
-              -s /tmp/sonora-tests \
-              -p "test_*.py" \
-              -v
+            sh -lc '
+              set -eu
+              # The suite imports tests.test_* across modules. Add the package
+              # marker to the ephemeral checkout so imports resolve consistently.
+              touch tests/__init__.py
+              python -m unittest discover \
+                -s tests \
+                -t . \
+                -p "test_*.py" \
+                -v
+            '
