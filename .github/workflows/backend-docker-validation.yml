@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: Checkout validation branch
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Show runner environment
         run: |
@@ -56,6 +58,64 @@ jobs:
               test -f /app/migrations/postgres/002_leases_and_fencing.sql
               echo "Runtime checks passed."
             '
+
+      - name: Measure media memory with API and BGUtil running
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=sonora-ad-backend:phase-3.5i
+          samples=$(mktemp -d)
+          chmod 755 "$samples"
+          git show 5c8b2e188c1bf03df6a136c0cd40c39d8497bb65:backend/src/media.py > "$samples/baseline.py"
+          # Generate synthetic inputs outside the measured container.
+          docker run --rm --user "$(id -u):$(id -g)" -v "$samples:/samples" --entrypoint sh "$image" -ec '
+            ffmpeg -loglevel error -f lavfi -i testsrc2=size=1920x1080:rate=24 -f lavfi -i sine=frequency=330 -t 12 -c:v libx264 -preset veryfast -threads 2 -c:a aac /samples/source.mp4
+            ffmpeg -loglevel error -f lavfi -i testsrc2=size=854x480:rate=1 -f lavfi -i sine=frequency=440 -t 24 -c:v libx264 -threads 2 -c:a aac -b:a 64k /samples/short.mp4
+            ffmpeg -loglevel error -stream_loop 59 -i /samples/short.mp4 -t 1440 -c copy /samples/long.mp4
+          '
+          trap 'docker rm -f media-ci >/dev/null 2>&1 || true' EXIT
+          for mode in baseline candidate; do
+            opts=()
+            if [[ "$mode" == baseline ]]; then
+              opts=(-v "$samples/baseline.py:/app/src/media.py:ro")
+            fi
+            docker run -d --name media-ci --memory 512m --memory-swap 512m --cpus 0.15 \
+              -v "$samples:/samples:ro" "${opts[@]}" "$image"
+            for i in {1..120}; do
+              if docker logs media-ci 2>&1 | grep 'Application startup complete' >/dev/null; then break; fi
+              sleep 1
+            done
+            docker logs media-ci 2>&1 | tail -12
+            docker exec -i media-ci python - "$mode" <<'PY'
+          from pathlib import Path
+          import sys, time, urllib.request
+          from src.media import make_analysis_clip, get_media_duration, cut_clip
+          cg = Path('/sys/fs/cgroup')
+          def report(stage):
+              print('MEDIA_BENCH', sys.argv[1], stage, 'peak_MiB', round(int((cg/'memory.peak').read_text())/1048576, 2), flush=True)
+          def health():
+              with urllib.request.urlopen('http://127.0.0.1:7860/health', timeout=30) as response:
+                  assert response.status == 200
+          health()
+          report('startup')
+          long = Path('/samples/long.mp4')
+          assert get_media_duration(long) >= 1439
+          assert make_analysis_clip(long, Path('/tmp/reuse.mp4'), require_audio=True) == long
+          report('24min_reuse')
+          source = Path('/samples/source.mp4')
+          for i in range(2):
+              t = time.monotonic()
+              out = cut_clip(source, Path('/tmp/cut.mp4'), 1, 8)
+              assert abs(get_media_duration(out)-8) < 0.5
+              clip = make_analysis_clip(out, Path('/tmp/analysis.mp4'), allow_proxy_reuse=False, require_audio=True)
+              assert abs(get_media_duration(clip)-8) < 1.5
+              report('transcode_%d_%.1fs' % (i, time.monotonic()-t))
+          health()
+          assert 'oom_kill 0' in (cg/'memory.events').read_text()
+          report('final')
+          PY
+            docker rm -f media-ci
+          done
 
       - name: Start isolated PostgreSQL 16
         run: |
