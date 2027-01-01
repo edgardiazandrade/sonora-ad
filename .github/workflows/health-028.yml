@@ -1,0 +1,13 @@
+name: Production health 028
+on:
+  push:
+    branches: [validation/v0.2.8-beta]
+    paths: ['.github/workflows/health-028.yml']
+permissions: {}
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: |
+          curl --fail --silent --show-error --max-time 150 https://sonora-ad.onrender.com/health | python -c 'import sys,json; h=json.load(sys.stdin); assert h["status"]=="ok"; print("API OK",h["pot_provider"]["status"])'
