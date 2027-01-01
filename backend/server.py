@@ -195,7 +195,40 @@ def _verify_stored_proxy_via_storage(storage: ObjectStorageAdapter, rec: Durable
 
 # Hooks exclusivos para pruebas locales de integración (en producción permanecen en None)
 _LOCAL_CHUNK_EXECUTOR_OVERRIDE: Any | None = None
+_LOCAL_POLISH_EXECUTOR_OVERRIDE: Any | None = None
 _LOCAL_DURATION_OVERRIDE: float | None = None
+
+
+def _build_params_fingerprint_for_job(rec: DurableJobRecord) -> str:
+    params = rec.processing_params or {}
+    return GeminiCheckpointManager.build_params_fingerprint(
+        mode=rec.mode,
+        extended_ad=bool(params.get("extended_ad", False)),
+        analysis_fps=float(params.get("analysis_fps", 1.0)),
+        general_video=bool(params.get("general", True)),
+    )
+
+
+def _has_valid_polished_script(
+    storage: ObjectStorageAdapter,
+    rec: DurableJobRecord,
+    *,
+    checkpoint_manager: GeminiCheckpointManager | None = None,
+    events_sink: list[dict[str, Any]] | None = None,
+) -> bool:
+    """Indica si el guion pulido es-MX ya está guardado y verificado en almacenamiento durable."""
+    cm = checkpoint_manager or GeminiCheckpointManager(storage, _DURABLE_JOB_STORE)
+    params_fp = _build_params_fingerprint_for_job(rec)
+    return (
+        cm.load_valid_script_artifact(
+            rec.job_id,
+            "polished",
+            rec.proxy_sha256,
+            params_fp,
+            events_sink=events_sink,
+        )
+        is not None
+    )
 _LOCAL_EVENTS_SINK: list[dict[str, Any]] | None = None
 _ENQUEUED_DURABLE_JOBS: set[str] = set()
 
@@ -286,6 +319,7 @@ def execute_durable_local_pipeline(
     lease_coordinator: LeaseCoordinator | None = None,
     title_identifier: HomologousTitleIdentifier | None = None,
     chunk_executor: Any | None = None,
+    polish_executor: Any | None = None,
     duration_override: float | None = None,
     chunk_sec: float = 240.0,
     worker_id: str = "worker-local",
@@ -379,46 +413,62 @@ def execute_durable_local_pipeline(
             raise JobCancelledError("Trabajo cancelado por el usuario antes de iniciar.")
 
         # 1. Verificar existencia e integridad SHA-256 del proxy almacenado (streaming sin cargar todo en RAM)
-        if not rec.proxy_key or not st.exists(rec.proxy_key):
-            return repo.mark_job_failed(
-                job_id,
-                fencing_token=lease.fencing_token,
-                worker_id=worker_id,
-                lease_id=lease.lease_id,
-                now_ts=_cur_now(),
-                error_report={"code": "proxy_missing", "detail": "El archivo proxy no existe en almacenamiento durable."},
-                progress_message="Proxy ausente; no se puede recuperar el trabajo.",
+        params_fp = _build_params_fingerprint_for_job(rec)
+        has_polished_without_proxy = (
+            rec.mode != "ad"
+            and cm.load_valid_script_artifact(
+                rec.job_id,
+                "polished",
+                rec.proxy_sha256,
+                params_fp,
                 events_sink=events_sink,
             )
-
-        if not st.verify_object_sha256_streaming(rec.proxy_key, rec.proxy_sha256):
-            return repo.mark_job_failed(
-                job_id,
-                fencing_token=lease.fencing_token,
-                worker_id=worker_id,
-                lease_id=lease.lease_id,
-                now_ts=_cur_now(),
-                error_report={"code": "proxy_hash_mismatch", "detail": "El SHA-256 del proxy almacenado no coincide."},
-                progress_message="Error de integridad en el proxy almacenado.",
-                events_sink=events_sink,
-            )
-
-        emit_pipeline_event("PROXY_VERIFIED", job_id=job_id, events_sink=events_sink, proxy_sha256=rec.proxy_sha256[:16])
-
-        # 2. Materializar proxy en directorio temporal por bloques (se borra al terminar)
+            is not None
+        )
+        proxy_exists = bool(rec.proxy_key and st.exists(rec.proxy_key))
         temp_work_dir.mkdir(parents=True, exist_ok=True)
         local_proxy_path = temp_work_dir / (rec.original_filename or f"{rec.work_id}.mp4")
-        if not st.copy_to_file_streaming(rec.proxy_key, local_proxy_path):
-            return repo.mark_job_failed(
-                job_id,
-                fencing_token=lease.fencing_token,
-                worker_id=worker_id,
-                lease_id=lease.lease_id,
-                now_ts=_cur_now(),
-                error_report={"code": "proxy_missing", "detail": "No se pudo materializar el proxy desde almacenamiento durable."},
-                progress_message="Error al preparar proxy para procesamiento.",
-                events_sink=events_sink,
-            )
+
+        if not proxy_exists:
+            if not has_polished_without_proxy:
+                return repo.mark_job_failed(
+                    job_id,
+                    fencing_token=lease.fencing_token,
+                    worker_id=worker_id,
+                    lease_id=lease.lease_id,
+                    now_ts=_cur_now(),
+                    error_report={"code": "proxy_missing", "detail": "El archivo proxy no existe en almacenamiento durable."},
+                    progress_message="Proxy ausente; no se puede recuperar el trabajo.",
+                    events_sink=events_sink,
+                )
+        else:
+            if not st.verify_object_sha256_streaming(rec.proxy_key, rec.proxy_sha256):
+                return repo.mark_job_failed(
+                    job_id,
+                    fencing_token=lease.fencing_token,
+                    worker_id=worker_id,
+                    lease_id=lease.lease_id,
+                    now_ts=_cur_now(),
+                    error_report={"code": "proxy_hash_mismatch", "detail": "El SHA-256 del proxy almacenado no coincide."},
+                    progress_message="Error de integridad en el proxy almacenado.",
+                    events_sink=events_sink,
+                )
+
+            emit_pipeline_event("PROXY_VERIFIED", job_id=job_id, events_sink=events_sink, proxy_sha256=rec.proxy_sha256[:16])
+
+            # 2. Materializar proxy en directorio temporal por bloques (se borra al terminar)
+            if not st.copy_to_file_streaming(rec.proxy_key, local_proxy_path):
+                if not has_polished_without_proxy:
+                    return repo.mark_job_failed(
+                        job_id,
+                        fencing_token=lease.fencing_token,
+                        worker_id=worker_id,
+                        lease_id=lease.lease_id,
+                        now_ts=_cur_now(),
+                        error_report={"code": "proxy_missing", "detail": "No se pudo materializar el proxy desde almacenamiento durable."},
+                        progress_message="Error al preparar proxy para procesamiento.",
+                        events_sink=events_sink,
+                    )
 
         # 3. Identificación homologada (separada del análisis de escenas, cacheada por proxy_sha256)
         ident_dict = rec.identification
@@ -465,6 +515,7 @@ def execute_durable_local_pipeline(
             extended_ad=bool(params.get("extended_ad", False)),
             duration_override=duration_override,
             chunk_executor=chunk_executor,
+            polish_executor=polish_executor,
             worker_id=worker_id,
             events_sink=events_sink,
             cancel_check=cancel_check,
@@ -563,6 +614,25 @@ def execute_durable_local_pipeline(
             progress_message="Guion y manifest.json completados.",
             events_sink=events_sink,
         )
+        # Eliminar proxy privado temporal SOLO tras confirmar COMPLETED (nunca en RECOVERABLE/CANCELLED)
+        if rec.proxy_key:
+            try:
+                if st.exists(rec.proxy_key):
+                    st.delete(rec.proxy_key)
+                    emit_pipeline_event(
+                        "TEMP_PROXY_DELETED",
+                        job_id=job_id,
+                        events_sink=events_sink,
+                        proxy_key=rec.proxy_key,
+                    )
+            except Exception as del_exc:
+                emit_pipeline_event(
+                    "TEMP_PROXY_DELETE_FAILED",
+                    job_id=job_id,
+                    events_sink=events_sink,
+                    proxy_key=rec.proxy_key,
+                    error=type(del_exc).__name__,
+                )
         if is_recovery:
             emit_pipeline_event("RECOVERY_COMPLETED", job_id=job_id, events_sink=events_sink, manifest_key=manifest_key)
         emit_pipeline_event("JOB_COMPLETED", job_id=job_id, events_sink=events_sink, manifest_key=manifest_key)
@@ -613,6 +683,9 @@ def _run_startup_sequence() -> dict[str, Any]:
             cm = getattr(_STATE_REPOSITORY, "_conn_manager", None)
             if cm is not None and hasattr(cm, "reopen"):
                 cm.reopen()
+            apply_mig_fn = getattr(_STATE_REPOSITORY, "apply_migrations", None)
+            if callable(apply_mig_fn):
+                apply_mig_fn()
             set_quota_state_repository(_STATE_REPOSITORY)
             try:
                 expire_stale_gemini_reservations(state_repository=_STATE_REPOSITORY)
@@ -847,17 +920,23 @@ def recover_and_enqueue_durable_jobs(
 
             # Verificar existencia e integridad SHA-256 del proxy antes de reanudar
             current_op = "verify_proxy"
+            has_polished_no_proxy = rec.mode != "ad" and _has_valid_polished_script(
+                _DURABLE_STORAGE,
+                rec,
+                checkpoint_manager=_CHECKPOINT_MANAGER,
+                events_sink=_LOCAL_EVENTS_SINK,
+            )
             if not rec.proxy_key or not _DURABLE_STORAGE.exists(rec.proxy_key):
-                repo.mark_job_failed(
-                    rec.job_id,
-                    error_report={"code": "proxy_missing", "detail": "Proxy ausente tras reinicio; trabajo irrecuperable."},
-                    progress_message="No se pudo recuperar el trabajo: falta el archivo proxy.",
-                    events_sink=_LOCAL_EVENTS_SINK,
-                )
-                summary["marked_failed"].append(rec.job_id)
-                continue
-
-            if not _verify_stored_proxy_via_storage(_DURABLE_STORAGE, rec):
+                if not has_polished_no_proxy:
+                    repo.mark_job_failed(
+                        rec.job_id,
+                        error_report={"code": "proxy_missing", "detail": "Proxy ausente tras reinicio; trabajo irrecuperable."},
+                        progress_message="No se pudo recuperar el trabajo: falta el archivo proxy.",
+                        events_sink=_LOCAL_EVENTS_SINK,
+                    )
+                    summary["marked_failed"].append(rec.job_id)
+                    continue
+            elif not _verify_stored_proxy_via_storage(_DURABLE_STORAGE, rec):
                 repo.mark_job_failed(
                     rec.job_id,
                     error_report={"code": "proxy_hash_mismatch", "detail": "SHA-256 del proxy incompatible tras reinicio."},
@@ -1325,6 +1404,7 @@ def _run_overlay_job(
                 checkpoint_manager=_CHECKPOINT_MANAGER,
                 title_identifier=_TITLE_IDENTIFIER,
                 chunk_executor=_LOCAL_CHUNK_EXECUTOR_OVERRIDE,
+                polish_executor=_LOCAL_POLISH_EXECUTOR_OVERRIDE,
                 duration_override=_LOCAL_DURATION_OVERRIDE,
                 worker_id=worker_id,
                 events_sink=_LOCAL_EVENTS_SINK,
@@ -2027,19 +2107,26 @@ async def create_local_upload_job(
 
             if durable_rec.state == DurableJobState.RECOVERABLE:
                 # Verificar integridad del proxy durable antes de reanudar
+                has_polished_no_proxy = durable_rec.mode != "ad" and _has_valid_polished_script(
+                    _DURABLE_STORAGE,
+                    durable_rec,
+                    checkpoint_manager=_CHECKPOINT_MANAGER,
+                    events_sink=_LOCAL_EVENTS_SINK,
+                )
                 if not durable_rec.proxy_key or not _DURABLE_STORAGE.exists(durable_rec.proxy_key):
-                    await asyncio.to_thread(
-                        repo.mark_job_failed,
-                        existing_id,
-                        error_report={"code": "proxy_missing", "detail": "Proxy ausente al reintentar recuperación."},
-                        progress_message="No se pudo reanudar: falta el archivo proxy durable.",
-                        events_sink=_LOCAL_EVENTS_SINK,
-                    )
-                    raise HTTPException(
-                        status_code=503,
-                        detail="No se pudo reanudar el trabajo: el proxy durable no está disponible.",
-                    )
-                if not await asyncio.to_thread(_verify_stored_proxy_via_storage, _DURABLE_STORAGE, durable_rec):
+                    if not has_polished_no_proxy:
+                        await asyncio.to_thread(
+                            repo.mark_job_failed,
+                            existing_id,
+                            error_report={"code": "proxy_missing", "detail": "Proxy ausente al reintentar recuperación."},
+                            progress_message="No se pudo reanudar: falta el archivo proxy durable.",
+                            events_sink=_LOCAL_EVENTS_SINK,
+                        )
+                        raise HTTPException(
+                            status_code=503,
+                            detail="No se pudo reanudar el trabajo: el proxy durable no está disponible.",
+                        )
+                elif not await asyncio.to_thread(_verify_stored_proxy_via_storage, _DURABLE_STORAGE, durable_rec):
                     await asyncio.to_thread(
                         repo.mark_job_failed,
                         existing_id,

@@ -1101,6 +1101,7 @@ def analyze_video_chunked(
     extended_ad: bool = False,
     duration_override: float | None = None,
     chunk_executor: Any | None = None,
+    polish_executor: Any | None = None,
     worker_id: str = "worker-main",
     events_sink: list[dict[str, Any]] | None = None,
     cancel_check: Any | None = None,
@@ -1115,6 +1116,58 @@ def analyze_video_chunked(
     con checkpoints verificados por bloque (Fase 3.4A) sin alterar prompts, segmentación ni AD.
     """
     work_dir.mkdir(parents=True, exist_ok=True)
+
+    params_fp = ""
+    valid_checkpoints: dict[int, Any] = {}
+    eff_repo = state_repository or (getattr(checkpoint_manager, "state_repository", None) if checkpoint_manager is not None else None)
+    eff_ft = max(0, int(fencing_token or 0))
+    now_fn = clock
+
+    def _cur_now() -> float | None:
+        return float(now_fn()) if now_fn is not None else None
+
+    if checkpoint_manager is not None and durable_job is not None:
+        from src.durable_storage import emit_pipeline_event
+
+        params_fp = checkpoint_manager.build_params_fingerprint(
+            mode=mode,
+            extended_ad=extended_ad,
+            analysis_fps=analysis_fps,
+            general_video=general_video,
+        )
+        # Reutilización temprana de guion pulido durable: evita leer proxy, repetir bloques o pulir (0 llamadas Gemini)
+        durable_polished_early = checkpoint_manager.load_valid_script_artifact(
+            durable_job.job_id,
+            "polished",
+            durable_job.proxy_sha256,
+            params_fp,
+            events_sink=events_sink,
+        )
+        if durable_polished_early is not None:
+            if cancel_check is not None and cancel_check():
+                raise JobCancelledError("Trabajo cancelado por el usuario.")
+            reused_script = EpisodeScript.model_validate(durable_polished_early)
+            emit_pipeline_event(
+                "POLISHED_SCRIPT_REUSED",
+                job_id=durable_job.job_id,
+                events_sink=events_sink,
+                segments=len(reused_script.segments),
+            )
+            if not general_video and reused_script.summary.strip():
+                _save_episode_continuity(video_path.stem, reused_script.summary)
+            output_json_path.parent.mkdir(parents=True, exist_ok=True)
+            output_json_path.write_text(
+                json.dumps(reused_script.model_dump(), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            if on_progress is not None:
+                on_progress(88, "Reutilizando guion pulido ya guardado...", reused_script.summary.strip())
+            print(
+                f"[Gemini:Pulido es-MX] Reutilizando artefacto durable sin llamadas a Gemini "
+                f"({len(reused_script.segments)} segmentos)."
+            )
+            return reused_script
+
     total_duration = float(duration_override) if (duration_override is not None and duration_override > 0) else get_media_duration(video_path)
     offsets = compute_dynamic_chunks(total_duration, chunk_sec=chunk_sec, min_chunk_sec=120.0, overlap_sec=5.0)
     continuity_text = "" if general_video else _load_recent_continuity(max_entries=3)
@@ -1129,25 +1182,10 @@ def analyze_video_chunked(
     gemini_metrics: list[dict[str, object]] = []
     character_gender_profile: dict[str, VoiceProfile] = {}
 
-    params_fp = ""
-    valid_checkpoints: dict[int, Any] = {}
-    eff_repo = state_repository or (getattr(checkpoint_manager, "state_repository", None) if checkpoint_manager is not None else None)
-    eff_ft = max(0, int(fencing_token or 0))
-    now_fn = clock
-
-    def _cur_now() -> float | None:
-        return float(now_fn()) if now_fn is not None else None
-
     if checkpoint_manager is not None and durable_job is not None:
         from src.checkpoint_manager import BlockSpec
         from src.durable_storage import DurableJobState, emit_pipeline_event
 
-        params_fp = checkpoint_manager.build_params_fingerprint(
-            mode=mode,
-            extended_ad=extended_ad,
-            analysis_fps=analysis_fps,
-            general_video=general_video,
-        )
         planned_meta = [
             {"block_index": idx - 1, "start_sec": round(off, 2), "end_sec": round(off + d, 2)}
             for idx, (off, d) in enumerate(offsets, start=1)
@@ -1387,20 +1425,64 @@ def analyze_video_chunked(
         segments=combined_segments,
     )
 
+    # Persistir guion consolidado en almacenamiento durable antes de ejecutar pulido es-MX
+    if checkpoint_manager is not None and durable_job is not None and full_script.segments:
+        checkpoint_manager.save_script_artifact(
+            job=durable_job,
+            stage="consolidated",
+            script_dict=full_script.model_dump(),
+            params_fingerprint=params_fp,
+            worker_id=worker_id,
+            require_job_lease=True,
+            lease_id=lease_id,
+            fencing_token=eff_ft,
+            now_ts=_cur_now(),
+            events_sink=events_sink,
+        )
+
     # Pulido único en español es-MX al final del capítulo (ahorra ~85% de llamadas y tokens)
     polished_cache = work_dir / f"polished_{mode}_v5_script.json"
-    if polished_cache.exists():
+    durable_polished_dict = None
+    if checkpoint_manager is not None and durable_job is not None:
+        durable_polished_dict = checkpoint_manager.load_valid_script_artifact(
+            durable_job.job_id,
+            "polished",
+            durable_job.proxy_sha256,
+            params_fp,
+            events_sink=events_sink,
+        )
+    if durable_polished_dict is not None:
+        from src.durable_storage import emit_pipeline_event
+
+        full_script = EpisodeScript.model_validate(durable_polished_dict)
+        emit_pipeline_event(
+            "POLISHED_SCRIPT_REUSED",
+            job_id=durable_job.job_id,
+            events_sink=events_sink,
+            segments=len(full_script.segments),
+        )
+    elif polished_cache.exists():
         print(f"[Gemini:Pulido es-MX] Reutilizando guion ya pulido: {polished_cache.name}")
         full_script = load_script(polished_cache)
-    elif full_script.segments and chunk_executor is None:
-        load_dotenv()
-        eff_polish_key = (api_key or "").strip() or (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
-        if eff_polish_key and not eff_polish_key.startswith("pega_aqui"):
-            client = genai.Client(api_key=eff_polish_key)
-            full_script = _polish_script_text_only(
-                client,
-                full_script,
-                "" if general_video else load_series_guide(),
+        if checkpoint_manager is not None and durable_job is not None and full_script.segments:
+            checkpoint_manager.save_script_artifact(
+                job=durable_job,
+                stage="polished",
+                script_dict=full_script.model_dump(),
+                params_fingerprint=params_fp,
+                worker_id=worker_id,
+                require_job_lease=True,
+                lease_id=lease_id,
+                fencing_token=eff_ft,
+                now_ts=_cur_now(),
+                events_sink=events_sink,
+            )
+    elif full_script.segments and (polish_executor is not None or chunk_executor is None):
+        guide_for_polish = "" if general_video else load_series_guide()
+        if polish_executor is not None:
+            full_script = polish_executor(
+                script=full_script,
+                guide_text=guide_for_polish,
                 metrics_out=gemini_metrics,
                 quota_scope=quota_scope,
                 daily_token_limit=daily_token_limit,
@@ -1409,6 +1491,49 @@ def analyze_video_chunked(
                 json.dumps(full_script.model_dump(), ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+            if checkpoint_manager is not None and durable_job is not None:
+                checkpoint_manager.save_script_artifact(
+                    job=durable_job,
+                    stage="polished",
+                    script_dict=full_script.model_dump(),
+                    params_fingerprint=params_fp,
+                    worker_id=worker_id,
+                    require_job_lease=True,
+                    lease_id=lease_id,
+                    fencing_token=eff_ft,
+                    now_ts=_cur_now(),
+                    events_sink=events_sink,
+                )
+        else:
+            load_dotenv()
+            eff_polish_key = (api_key or "").strip() or (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+            if eff_polish_key and not eff_polish_key.startswith("pega_aqui"):
+                client = genai.Client(api_key=eff_polish_key)
+                full_script = _polish_script_text_only(
+                    client,
+                    full_script,
+                    guide_for_polish,
+                    metrics_out=gemini_metrics,
+                    quota_scope=quota_scope,
+                    daily_token_limit=daily_token_limit,
+                )
+                polished_cache.write_text(
+                    json.dumps(full_script.model_dump(), ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                if checkpoint_manager is not None and durable_job is not None:
+                    checkpoint_manager.save_script_artifact(
+                        job=durable_job,
+                        stage="polished",
+                        script_dict=full_script.model_dump(),
+                        params_fingerprint=params_fp,
+                        worker_id=worker_id,
+                        require_job_lease=True,
+                        lease_id=lease_id,
+                        fencing_token=eff_ft,
+                        now_ts=_cur_now(),
+                        events_sink=events_sink,
+                    )
 
     if not general_video and full_script.summary.strip():
         _save_episode_continuity(video_path.stem, full_script.summary)

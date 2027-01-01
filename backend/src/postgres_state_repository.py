@@ -18,6 +18,7 @@ La coordinación de leases y `fencing_token` sigue delegada al `LeaseCoordinator
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import hmac
 import json
 import os
@@ -70,6 +71,11 @@ MIGRATION_ADVISORY_LOCK_KEY = 730918452019374611
 _DSN_CRED_RE = re.compile(r"(postgres(?:ql)?://[^:/@\s]+:)([^@\s]+)(@)", re.IGNORECASE)
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _RETRYABLE_PG_SQLSTATES = frozenset({"40001", "40P01"})  # serialization_failure, deadlock_detected
+
+
+def _dedup_advisory_lock_key(owner_id: str, proxy_sha256: str, mode: str) -> int:
+    digest = hashlib.sha256(f"sonorad:dedup:{owner_id}:{proxy_sha256}:{mode}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], byteorder="big", signed=True)
 
 
 def _sanitize_pg_message(msg: str, secrets_to_mask: tuple[str, ...] = ()) -> str:
@@ -718,6 +724,16 @@ class PostgresStateRepository(StateRepository):
         expires_dt = _epoch_to_dt(time.time() + ttl_sec) if (ttl_sec and ttl_sec > 0) else None
 
         def _op(cur: Any) -> tuple[DurableJobRecord, bool]:
+            if proxy_sha256:
+                lock_key = _dedup_advisory_lock_key(owner_id, proxy_sha256, mode)
+                try:
+                    cur.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
+                except Exception as lock_exc:
+                    if self._conn_factory is None:
+                        raise
+                    if "pg_advisory_xact_lock" not in str(lock_exc).lower():
+                        raise
+
             cur.execute(f"SELECT {self._JOB_SELECT_COLS} FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,))
             row = cur.fetchone()
             if row is not None:

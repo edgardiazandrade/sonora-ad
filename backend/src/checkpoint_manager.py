@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 import time
 from typing import Any, Callable
@@ -354,6 +356,158 @@ class GeminiCheckpointManager:
             return f"jobs/{job_id}/blocks/{block_id}_g{int(fencing_token)}.json"
         return f"jobs/{job_id}/blocks/{block_id}.json"
 
+    @staticmethod
+    def script_artifact_object_key(job_id: str, stage: str, params_fingerprint: str = "") -> str:
+        """Clave durable determinista para el guion consolidado o pulido es-MX."""
+        safe_stage = "polished" if str(stage).strip().lower() == "polished" else "consolidated"
+        fp_hash = hashlib.sha256((params_fingerprint or "default").encode("utf-8")).hexdigest()[:16]
+        return f"jobs/{job_id}/scripts/{safe_stage}_{fp_hash}.json"
+
+    def save_script_artifact(
+        self,
+        *,
+        job: DurableJobRecord,
+        stage: str,
+        script_dict: dict[str, Any],
+        params_fingerprint: str = "",
+        worker_id: str | None = None,
+        require_job_lease: bool = False,
+        lease_id: str | None = None,
+        fencing_token: int = 0,
+        now_ts: float | None = None,
+        events_sink: list[dict[str, Any]] | None = None,
+    ) -> str:
+        """Persiste y verifica por SHA-256 el guion consolidado o pulido es-MX antes de alinear/exportar."""
+        safe_stage = str(stage).strip().lower()
+        if safe_stage not in ("consolidated", "polished"):
+            raise ValueError(f"Etapa de artefacto de guion inválida: '{stage}'.")
+        ok, err = self.validate_gemini_block_payload(script_dict)
+        if not ok:
+            raise ValueError(f"Guion '{safe_stage}' inválido: {err}")
+
+        if worker_id is not None and require_job_lease:
+            if not self.is_job_lease_owner(
+                job.job_id,
+                worker_id,
+                lease_id=lease_id,
+                fencing_token=(fencing_token if fencing_token > 0 else None),
+                now_ts=now_ts,
+            ):
+                if self.lease_coordinator is not None and fencing_token > 0:
+                    cur_ft = self.lease_coordinator.current_fencing_token(job.job_id)
+                    if cur_ft != fencing_token:
+                        raise FencingTokenMismatchError(
+                            f"Worker '{worker_id}' tiene fencing_token obsoleto ({fencing_token} != {cur_ft}) "
+                            f"al guardar artefacto '{safe_stage}' de '{job.job_id}'."
+                        )
+                raise LeaseLostError(
+                    f"Worker '{worker_id}' perdió el job lease de '{job.job_id}' al guardar artefacto '{safe_stage}'."
+                )
+
+        canonical_bytes = json.dumps(
+            script_dict, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        payload_sha256 = hashlib.sha256(canonical_bytes).hexdigest()
+        artifact = {
+            "schema_version": 1,
+            "job_id": job.job_id,
+            "work_id": job.work_id,
+            "proxy_sha256": job.proxy_sha256,
+            "params_fingerprint": params_fingerprint,
+            "stage": safe_stage,
+            "payload_sha256": payload_sha256,
+            "fencing_token": max(0, int(fencing_token or 0)),
+            "saved_at": time.time(),
+            "script": script_dict,
+        }
+        key = self.script_artifact_object_key(job.job_id, safe_stage, params_fingerprint)
+        obj_meta = self.storage.put_json(key, artifact)
+        if not self.storage.exists(key):
+            raise RuntimeError(f"Verificación fallida: el artefacto {key} no existe tras guardar.")
+        if obj_meta.sha256 and not self.storage.verify_object_sha256_streaming(key, obj_meta.sha256):
+            raise RuntimeError(f"Verificación fallida: SHA-256 inválido al releer artefacto {key}.")
+        verified_raw = self.storage.get_json(key)
+        if not isinstance(verified_raw, dict) or verified_raw.get("payload_sha256") != payload_sha256:
+            raise RuntimeError(f"Verificación fallida: payload_sha256 no coincide en artefacto {key}.")
+        event_name = "POLISHED_SCRIPT_SAVED" if safe_stage == "polished" else "CONSOLIDATED_SCRIPT_SAVED"
+        emit_pipeline_event(
+            event_name,
+            job_id=job.job_id,
+            events_sink=events_sink,
+            stage=safe_stage,
+            key=key,
+            payload_sha256=payload_sha256[:16],
+            segments=len(script_dict.get("segments") or []),
+        )
+        return key
+
+    def load_valid_script_artifact(
+        self,
+        job_id: str,
+        stage: str,
+        expected_proxy_sha256: str,
+        expected_params_fingerprint: str = "",
+        *,
+        events_sink: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        """Recupera y valida un artefacto durable de guion (consolidado o pulido es-MX)."""
+        safe_stage = str(stage).strip().lower()
+        if safe_stage not in ("consolidated", "polished"):
+            return None
+        key = self.script_artifact_object_key(job_id, safe_stage, expected_params_fingerprint)
+        if not self.storage.exists(key):
+            return None
+        try:
+            raw = self.storage.get_json(key)
+        except (CorruptStoredObjectError, Exception) as exc:
+            emit_pipeline_event(
+                "SCRIPT_ARTIFACT_REJECTED",
+                job_id=job_id,
+                events_sink=events_sink,
+                stage=safe_stage,
+                key=key,
+                reason=f"corrupt:{type(exc).__name__}",
+            )
+            return None
+        if not isinstance(raw, dict):
+            emit_pipeline_event("SCRIPT_ARTIFACT_REJECTED", job_id=job_id, events_sink=events_sink, stage=safe_stage, key=key, reason="not_object")
+            return None
+        if raw.get("job_id") != job_id:
+            emit_pipeline_event("SCRIPT_ARTIFACT_REJECTED", job_id=job_id, events_sink=events_sink, stage=safe_stage, key=key, reason="job_id_mismatch")
+            return None
+        if expected_proxy_sha256 and raw.get("proxy_sha256") != expected_proxy_sha256:
+            emit_pipeline_event("SCRIPT_ARTIFACT_REJECTED", job_id=job_id, events_sink=events_sink, stage=safe_stage, key=key, reason="proxy_sha256_mismatch")
+            return None
+        if expected_params_fingerprint and raw.get("params_fingerprint") != expected_params_fingerprint:
+            emit_pipeline_event("SCRIPT_ARTIFACT_REJECTED", job_id=job_id, events_sink=events_sink, stage=safe_stage, key=key, reason="params_mismatch")
+            return None
+        if raw.get("stage") != safe_stage:
+            emit_pipeline_event("SCRIPT_ARTIFACT_REJECTED", job_id=job_id, events_sink=events_sink, stage=safe_stage, key=key, reason="stage_mismatch")
+            return None
+        script_dict = raw.get("script")
+        if not isinstance(script_dict, dict):
+            emit_pipeline_event("SCRIPT_ARTIFACT_REJECTED", job_id=job_id, events_sink=events_sink, stage=safe_stage, key=key, reason="missing_script")
+            return None
+        ok, err = self.validate_gemini_block_payload(script_dict)
+        if not ok:
+            emit_pipeline_event("SCRIPT_ARTIFACT_REJECTED", job_id=job_id, events_sink=events_sink, stage=safe_stage, key=key, reason=err)
+            return None
+        expected_hash = str(raw.get("payload_sha256") or "")
+        actual_hash = hashlib.sha256(
+            json.dumps(script_dict, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        if not expected_hash or actual_hash != expected_hash:
+            emit_pipeline_event(
+                "SCRIPT_ARTIFACT_REJECTED",
+                job_id=job_id,
+                events_sink=events_sink,
+                stage=safe_stage,
+                key=key,
+                reason="payload_sha256_mismatch",
+            )
+            return None
+        return script_dict
+
     def acquire_block_lease(
         self,
         block_id: str,
@@ -467,12 +621,14 @@ class GeminiCheckpointManager:
             return True
 
         auth_keys_by_block: dict[int, CheckpointReference] = {}
+        rejected_authoritative_keys: set[str] = set()
         if self.state_repository is not None:
             for ref in self.state_repository.list_checkpoint_references(job_id):
                 auth_keys_by_block[ref.block_index] = ref
                 if ref.size_bytes > 0:
                     head = self.storage.head_object(ref.object_key)
                     if head is None or head.size_bytes != ref.size_bytes:
+                        rejected_authoritative_keys.add(ref.object_key)
                         emit_pipeline_event(
                             "CHECKPOINT_REJECTED",
                             job_id=job_id,
@@ -483,6 +639,7 @@ class GeminiCheckpointManager:
                         continue
                 if ref.sha256:
                     if not self.storage.verify_object_sha256_streaming(ref.object_key, ref.sha256):
+                        rejected_authoritative_keys.add(ref.object_key)
                         emit_pipeline_event(
                             "CHECKPOINT_REJECTED",
                             job_id=job_id,
@@ -494,6 +651,7 @@ class GeminiCheckpointManager:
                 try:
                     raw = self.storage.get_json(ref.object_key)
                     if raw is None:
+                        rejected_authoritative_keys.add(ref.object_key)
                         emit_pipeline_event(
                             "CHECKPOINT_REJECTED",
                             job_id=job_id,
@@ -504,6 +662,7 @@ class GeminiCheckpointManager:
                         continue
                     cp = BlockCheckpoint.model_validate(raw)
                 except (CorruptStoredObjectError, Exception) as exc:
+                    rejected_authoritative_keys.add(ref.object_key)
                     emit_pipeline_event(
                         "CHECKPOINT_REJECTED",
                         job_id=job_id,
@@ -513,6 +672,7 @@ class GeminiCheckpointManager:
                     )
                     continue
                 if cp.fencing_token != ref.fencing_token:
+                    rejected_authoritative_keys.add(ref.object_key)
                     emit_pipeline_event(
                         "CHECKPOINT_REJECTED",
                         job_id=job_id,
@@ -524,10 +684,12 @@ class GeminiCheckpointManager:
                 if _validate_cp(cp, key=ref.object_key):
                     emit_pipeline_event("CHECKPOINT_FOUND", job_id=job_id, block_id=cp.block_id, events_sink=events_sink, block_index=cp.block_index)
                     valid_blocks[cp.block_index] = cp
+                else:
+                    rejected_authoritative_keys.add(ref.object_key)
 
         prefix = f"jobs/{job_id}/blocks/"
         for key in self.storage.list_keys(prefix):
-            if not key.endswith(".json"):
+            if not key.endswith(".json") or key in rejected_authoritative_keys:
                 continue
             try:
                 raw = self.storage.get_json(key)
