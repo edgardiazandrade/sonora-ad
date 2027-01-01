@@ -195,7 +195,8 @@ class SonoraUnitTests {
 
     @Test
     fun liveHttpsHealthCheck_withResilientDohFallback() {
-        // Prueba real contra https://sonora-ad.onrender.com/health forzando el respaldo DoH (primario falla simulado)
+        // CI targets staging. Allow a cold start while still exercising the DoH fallback.
+        val healthBase = System.getenv("SONORA_TEST_HEALTH_BASE") ?: BackendClient.DEFAULT_BACKEND_URL
         val failingPrimary = object : Dns {
             override fun lookup(hostname: String): List<InetAddress> =
                 throw UnknownHostException("Simulated broken system DNS")
@@ -203,11 +204,12 @@ class SonoraUnitTests {
         val client = OkHttpClient.Builder()
             .dns(ResilientDns(primary = failingPrimary))
             .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .callTimeout(150, TimeUnit.SECONDS)
             .build()
 
         val req = Request.Builder()
-            .url("${BackendClient.DEFAULT_BACKEND_URL}/health")
+            .url("$healthBase/health")
             .get()
             .build()
 

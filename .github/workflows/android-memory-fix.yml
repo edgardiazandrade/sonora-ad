@@ -17,4 +17,6 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - run: bash gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
+      - run: bash gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest
+        env:
+          SONORA_TEST_HEALTH_BASE: https://sonora-ad-staging.onrender.com
