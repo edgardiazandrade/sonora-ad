@@ -526,6 +526,11 @@ def get_ffmpeg_thread_args() -> list[str]:
     return ["-threads", "1"] if is_low_memory_mode() else []
 
 
+def _video_output_limits() -> list[str]:
+    """Input -threads applies only to decoding. Bound filtering and encoding too."""
+    return ["-filter_threads", "1", "-threads:v", "1"] if is_low_memory_mode() else []
+
+
 def get_ytdlp_js_runtime(prefer: str | None = None) -> tuple[str, list[str]]:
     """
     Selecciona el runtime JS para el solver EJS de yt-dlp y registra explícitamente cuál se usa.
@@ -615,6 +620,7 @@ def cut_clip(
         [
             "-c:v",
             "libx264",
+            *_video_output_limits(),
             "-preset",
             "veryfast",
             "-crf",
@@ -823,6 +829,7 @@ def make_analysis_clip(
                 attempt_vf,
                 "-c:v",
                 "libx264",
+                *_video_output_limits(),
                 "-pix_fmt",
                 "yuv420p",
                 "-preset",
