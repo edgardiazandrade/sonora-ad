@@ -57,20 +57,23 @@ jobs:
               echo "Runtime checks passed."
             '
 
+      - name: Prepare test package marker on runner
+        run: |
+          # Create the package marker on the GitHub Actions checkout, where
+          # the runner owns the workspace. The Docker container runs as UID 1000
+          # and must not need write access to the mounted checkout.
+          touch backend/tests/__init__.py
+
       - name: Run complete backend test suite inside Docker
         run: |
           # Mount the complete backend tree, not only tests/: several tests
           # inspect sibling source/configuration files relative to their own path.
-          # The mount is writable only inside this disposable GitHub Actions runner.
           docker run --rm \
             --volume "${{ github.workspace }}/backend:/workspace/backend" \
             --workdir /workspace/backend \
             sonora-ad-backend:phase-3.5i \
             sh -lc '
               set -eu
-              # The suite imports tests.test_* across modules. Add the package
-              # marker to the ephemeral checkout so imports resolve consistently.
-              touch tests/__init__.py
               python -m unittest discover \
                 -s tests \
                 -t . \
