@@ -221,6 +221,15 @@ class BackwardSeekReactivationTests {
     // F4: Retroceso después de pausa confirmada (SILENCIO_PROBABLE -> CONFIRMED_PAUSE -> CONFIRMED en 100s)
     @Test
     fun f4_rewindAfterConfirmedPause_emitsSeekBackwardAndReactivatesCues() {
+        verifyRewindAfterSilence(explicitPause = true)
+    }
+
+    @Test
+    fun f4_rewindAfterProbableSilence_emitsSeekBackwardAndReactivatesCues() {
+        verifyRewindAfterSilence(explicitPause = false)
+    }
+
+    private fun verifyRewindAfterSilence(explicitPause: Boolean) {
         val clock = AtomicLong(4_000L)
         val principal = ContinuousPlaybackClock(sessionId = 1L, monotonicTimeMsProvider = { clock.get() })
         val observer = AcousticObserverClock(sessionId = 1L, monotonicTimeMsProvider = { clock.get() })
@@ -232,16 +241,27 @@ class BackwardSeekReactivationTests {
         speakComplete(scheduler, 110_000L, clock)
         speakComplete(scheduler, 120_000L, clock)
 
-        // Pausa confirmada (2 ventanas de silencio)
+        // Silence remains provisional. Exercise both silence and an explicitly confirmed pause.
         clock.addAndGet(3_000L)
         observer.observeOutcome(outcome(AcousticSyncStatus.COINCIDENCIA_INSUFICIENTE, 130.0), MatchConfidence.INSUFFICIENT, 133.0, "ref_ep1")
         clock.addAndGet(3_000L)
         val pauseEvts = observer.observeOutcome(outcome(AcousticSyncStatus.SILENCIO_PROBABLE, 130.0), MatchConfidence.INSUFFICIENT, 136.0, "ref_ep1")
-        assertEquals(AcousticClockEventType.CONFIRMED_PAUSE, pauseEvts.last().eventType)
-        principal.applyEvent(pauseEvts.last())
-        scheduler.onPauseConfirmed(133_000L, allowCurrentUtteranceToFinish = true)
+        val possible = pauseEvts.last()
+        assertEquals(AcousticClockEventType.POSSIBLE_PAUSE, possible.eventType)
+        principal.applyEvent(possible)
+        assertTrue(principal.isAdvancing)
+        if (explicitPause) {
+            principal.applyEvent(possible.copy(
+                eventType = AcousticClockEventType.CONFIRMED_PAUSE,
+                previousPositionSec = 133.0,
+                candidatePositionSec = 133.0,
+                confirmationEvidence = "Explicit pause confirmation for protocol test",
+            ))
+            assertFalse(principal.isAdvancing)
+            scheduler.onPauseConfirmed(133_000L, allowCurrentUtteranceToFinish = true)
+        }
 
-        // Usuario retrocede mientras estaba en pausa y reanuda en 100.0s
+        // A confirmed backward seek reactivates cues regardless of the preceding silence.
         clock.addAndGet(5_000L)
         val resumeEvts = observer.observeOutcome(
             outcome(AcousticSyncStatus.SINCRONIZADO, 100.0, driftSec = -33.0, recovered = true),
