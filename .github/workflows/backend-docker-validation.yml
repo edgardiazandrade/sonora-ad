@@ -113,7 +113,7 @@ jobs:
         run: docker rm -fv sonora-pg
 
       - name: Validate isolated Cloudflare R2 bucket
-        if: github.ref == 'refs/heads/validation/phase-3.5i-docker'
+        if: github.ref == 'refs/heads/validation/phase-3.5i-docker' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[validate-r2]'))
         shell: bash
         env:
           SONORA_R2_ACCOUNT_ID: ${{ secrets.SONORA_R2_TEST_ACCOUNT_ID }}
@@ -121,9 +121,8 @@ jobs:
           SONORA_R2_SECRET_ACCESS_KEY: ${{ secrets.SONORA_R2_TEST_SECRET_ACCESS_KEY }}
         run: |
           if [[ -z "$SONORA_R2_ACCOUNT_ID$SONORA_R2_ACCESS_KEY_ID$SONORA_R2_SECRET_ACCESS_KEY" ]]; then
-            echo "::warning::R2 pending - no dedicated test credentials configured"
-            echo "R2 pending - test did not run" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            echo "::error::Dedicated R2 test credentials required"
+            exit 1
           fi
           [[ "$SONORA_R2_ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]]
           [[ -n "$SONORA_R2_ACCESS_KEY_ID" && -n "$SONORA_R2_SECRET_ACCESS_KEY" ]]
