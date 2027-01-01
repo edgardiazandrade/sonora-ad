@@ -671,6 +671,97 @@ _STARTUP_LOCK = threading.RLock()
 _STARTUP_COMPLETED = False
 
 
+def _staging_recovery_probe():
+    import hashlib
+    from src.analyzer import Segment
+    storage, repo = _DURABLE_STORAGE, _STATE_REPOSITORY
+    if (os.getenv("RENDER_SERVICE_ID") != "srv-dcrhko8m7kps739bq6mg"
+            or _STATE_BACKEND != "postgres"
+            or type(storage).__name__ != "R2ObjectStorageAdapter"
+            or storage.config.bucket != "sonorad-ci-tests"):
+        raise RuntimeError("probe isolation guard")
+    jid = "probe36c4_8ab05e2"
+    row = repo.get_job(jid)
+    if row and row.state == DurableJobState.COMPLETED:
+        assert storage.exists(row.manifest_key)
+        print("PROBE36 manifest retained", flush=True)
+        return
+
+    def _make_proxy_bytes(tag: str) -> bytes:
+        return b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + tag.encode("utf-8") + (b"A" * 4096)
+
+
+    def _make_seg(start_sec: float, end_sec: float, text: str, seg_type: str = "ad") -> Segment:
+        return Segment(
+            type=seg_type,  # type: ignore[arg-type]
+            start_sec=round(start_sec, 2),
+            end_sec=round(end_sec, 2),
+            speaker_id="AD" if seg_type == "ad" else "CHAR_01",
+            character_name="Narrador AD" if seg_type == "ad" else "Koharu",
+            voice_profile="narrator_ad" if seg_type == "ad" else "female_young",
+            text=text,
+        )
+
+
+
+    if row is None:
+        job_id = work_id = jid
+        mode, owner_id = "both", "synthetic36c4"
+        proxy_bytes = _make_proxy_bytes(job_id)
+        psha = hashlib.sha256(proxy_bytes).hexdigest()
+        pkey = DurableJobStore.proxy_object_key(job_id, psha)
+        storage.put_bytes(pkey, proxy_bytes, content_type="video/mp4")
+        repo.create_job(
+            job_id=job_id,
+            work_id=work_id,
+            owner_id=owner_id,
+            source_kind="local",
+            mode=mode,
+            original_filename=f"{job_id}.mp4",
+            proxy_sha256=psha,
+            processing_params={"mode": mode, "extended_ad": False, "general": True, "analysis_fps": 1.0},
+        )
+        repo.update_job_state(job_id, DurableJobState.UPLOADED, proxy_sha256=psha, proxy_key=pkey)
+        phase = 1
+    else:
+        phase = 3 if storage.exists("probe36c4/8ab05e2/ready.json") else 2
+    calls, polished, events = [], [], []
+    def chunk(**kw):
+        i = int(kw["chunk_tag"])
+        if phase == 1 and i == 4:
+            raise RuntimeError("probe-stop-1")
+        calls.append(i)
+        offset = float(kw["offset"])
+        return ([_make_seg(offset+2, offset+6, f"Escena {i}")], [f"Resumen {i}"])
+    def polish(**kw):
+        polished.append(1)
+        return kw["script"]
+    def stop(*args):
+        raise RuntimeError("probe-stop-2")
+    try:
+        final = execute_durable_local_pipeline(
+            jid, chunk_executor=chunk, polish_executor=polish, events_sink=events,
+            worker_id=f"probe36-{phase}", duration_override=1440 if phase < 3 else None,
+            before_manifest_commit_hook=stop if phase == 2 else None)
+    except RuntimeError as exc:
+        if str(exc) != f"probe-stop-{phase}":
+            raise
+        if phase == 1:
+            assert calls == [1,2,3] and not polished
+        elif phase == 2:
+            assert calls == [4,5,6] and len(polished) == 1
+            assert any(e["event"] == "POLISHED_SCRIPT_SAVED" for e in events)
+            storage.put_json("probe36c4/8ab05e2/ready.json", {"ready": True})
+            storage.delete(row.proxy_key)
+            assert not storage.exists(row.proxy_key)
+    else:
+        assert phase == 3 and not calls and not polished
+        assert any(e["event"] == "POLISHED_SCRIPT_REUSED" for e in events)
+        assert final.state == DurableJobState.COMPLETED and storage.exists(final.manifest_key)
+        storage.delete("probe36c4/8ab05e2/ready.json")
+    print(f"PROBE36 PASS phase={phase} calls={calls} polish={len(polished)}", flush=True)
+
+
 def _run_startup_sequence() -> dict[str, Any]:
     """Ejecuta la secuencia ordenada de inicialización del servidor (protegida contra doble ejecución)."""
     global _STARTUP_COMPLETED
@@ -693,7 +784,11 @@ def _run_startup_sequence() -> dict[str, Any]:
                 pass
         _cleanup_abandoned_uploads()
         interrupted = mark_interrupted_jobs_on_startup()
-        recovery = recover_and_enqueue_durable_jobs(enqueue=True)
+        if os.getenv("RENDER_SERVICE_ID") == "srv-dcrhko8m7kps739bq6mg":
+            _staging_recovery_probe()
+            recovery = dict(enqueued=[], marked_failed=[], corrupt=[], inconsistent=[])
+        else:
+            recovery = recover_and_enqueue_durable_jobs(enqueue=True)
         _STARTUP_COMPLETED = True
         log_memory_snapshot("startup_ready", extra={"state_backend": _STATE_BACKEND})
         if interrupted or recovery["enqueued"] or recovery["marked_failed"] or recovery["corrupt"] or recovery["inconsistent"]:
