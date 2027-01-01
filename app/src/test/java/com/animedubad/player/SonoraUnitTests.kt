@@ -92,17 +92,19 @@ class SonoraUnitTests {
 
     @Test
     fun backendUrlValidation_enforcesHttpsAndCentralizedDefault() {
-        assertEquals("https://sonora-ad.onrender.com", BackendClient.DEFAULT_BACKEND_URL)
+        assertEquals("https://sonora-ad-staging.onrender.com", BackendClient.DEFAULT_BACKEND_URL)
         assertEquals(
-            "https://sonora-ad.onrender.com",
-            BackendClient.normalizeAndValidateBaseUrl("https://sonora-ad.onrender.com/"),
+            "https://sonora-ad-staging.onrender.com",
+            BackendClient.normalizeAndValidateBaseUrl("https://sonora-ad-staging.onrender.com/"),
         )
-        assertEquals("http://10.0.2.2:8000", BackendClient.normalizeAndValidateBaseUrl("http://10.0.2.2:8000"))
+        for (url in listOf("http://10.0.2.2:8000", "https://sonora-ad.onrender.com", "https://sonora-ad-staging.onrender.com.example.org")) {
+            assertTrue(runCatching { BackendClient.normalizeAndValidateBaseUrl(url) }.exceptionOrNull() is IllegalArgumentException)
+        }
 
         var rejectedHttp = false
         try {
-            BackendClient.normalizeAndValidateBaseUrl("http://sonora-ad.onrender.com")
-        } catch (_: IllegalStateException) {
+            BackendClient.normalizeAndValidateBaseUrl("http://sonora-ad-staging.onrender.com")
+        } catch (_: IllegalArgumentException) {
             rejectedHttp = true
         }
         assertTrue("Debe rechazar HTTP en dominio público", rejectedHttp)
@@ -124,7 +126,7 @@ class SonoraUnitTests {
         }
 
         val dns = ResilientDns(primary = failingPrimary, fallbacks = listOf(maliciousFallback, validFallback))
-        val resolved = dns.lookup("sonora-ad.onrender.com")
+        val resolved = dns.lookup("sonora-ad-staging.onrender.com")
         assertEquals(1, resolved.size)
         assertEquals("216.24.57.16", resolved.first().hostAddress)
     }
@@ -177,7 +179,7 @@ class SonoraUnitTests {
             restrictedMsg,
         )
 
-        val netMsg = BackendClient.formatNetworkError(UnknownHostException("sonora-ad.onrender.com"))
+        val netMsg = BackendClient.formatNetworkError(UnknownHostException("sonora-ad-staging.onrender.com"))
         assertTrue(netMsg.contains("No se pudo encontrar el servidor"))
         assertFalse(netMsg.contains("UnknownHostException"))
 
@@ -195,7 +197,7 @@ class SonoraUnitTests {
 
     @Test
     fun liveHttpsHealthCheck_withResilientDohFallback() {
-        // Prueba real contra https://sonora-ad.onrender.com/health forzando el respaldo DoH (primario falla simulado)
+        // Prueba real contra https://sonora-ad-staging.onrender.com/health forzando el respaldo DoH (primario falla simulado)
         val failingPrimary = object : Dns {
             override fun lookup(hostname: String): List<InetAddress> =
                 throw UnknownHostException("Simulated broken system DNS")
