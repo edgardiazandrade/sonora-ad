@@ -746,21 +746,26 @@ class BackendClient(private val repository: OverlayRepository) {
                         onProgress(38, "Error temporal de conexión. Reintentando envío automáticamente (1/1)...", "")
                     },
                 ) {
-                    val req = Request.Builder()
-                        .url(uploadUrl)
-                        .withAuthHeaders(base = base, optionalFreeApiKey = optionalFreeApiKey)
-                        .post(streamingBody)
-                        .build()
-                    uploadHttpClient.newCall(req).execute().use { resp ->
-                        val body = resp.body?.string().orEmpty()
-                        if (resp.code == 401) {
-                            repository.clearAuthCredentials()
-                            error("La sesión del servidor caducó durante la carga. Intenta subir el video nuevamente.")
+                    fun upload(refresh: Boolean): String? {
+                        val req = Request.Builder()
+                            .url(uploadUrl)
+                            .withAuthHeaders(base = base, optionalFreeApiKey = optionalFreeApiKey,
+                                forceRefreshAuth = refresh)
+                            .post(streamingBody)
+                            .build()
+                        return uploadHttpClient.newCall(req).execute().use { resp ->
+                            val body = resp.body?.string().orEmpty()
+                            when {
+                                resp.isSuccessful -> body
+                                UploadSessionPolicy.canRenew(resp.code, body, refresh) -> null
+                                resp.code == 401 -> error("El servidor rechazó la credencial de esta instalación (HTTP 401).")
+                                else -> error("Error del servidor (HTTP ${resp.code}): ${body.take(260)}")
+                            }
                         }
-                        if (!resp.isSuccessful) {
-                            error("Error del servidor (HTTP ${resp.code}): ${body.take(260)}")
-                        }
-                        body
+                    }
+                    upload(false) ?: run {
+                        onProgress(38, "Sesión perdida. Renovando la sesión y reenviando el video una vez...", "")
+                        checkNotNull(upload(true))
                     }
                 }
             } finally {
