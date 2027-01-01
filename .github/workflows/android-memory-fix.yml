@@ -1,7 +1,7 @@
 name: Android session recovery
 on:
   push:
-    branches: [fix/phase-3.6c2-memory]
+    branches: [validation/v0.2.8-beta]
     paths: ['app/**', '.github/workflows/android-memory-fix.yml']
 permissions:
   contents: read

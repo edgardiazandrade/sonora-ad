@@ -4,7 +4,7 @@ on:
   push:
     branches:
       - validation/phase-3.6c3-persistence
-      - fix/phase-3.6c2-memory
+      - validation/v0.2.8-beta
       - validation/phase-3.5i-docker
       - staging/phase-3.5m-render
       - integration/v0.2.7-beta
