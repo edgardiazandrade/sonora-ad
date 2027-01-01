@@ -133,6 +133,13 @@ jobs:
                   ad = _align_script_for_device_tts(script, 'ad', long)
                   vad.assert_called_once_with(long)
                   assert ad.segments and all(s.type == 'ad' for s in ad.segments)
+              from src.local_audio import _stream_vad
+              def continuous(samples):
+                  assert len(samples) <= 34 * 16000
+                  return [dict(start=0, end=len(samples))]
+              spans = _stream_vad(long, continuous)
+              assert len(spans) == 1 and abs(spans[0]['end']/16000 - 1440) < 2
+              report('24min_pcm_stream')
               health()
               assert 'oom_kill 0' in (cg/'memory.events').read_text()
           report('final')

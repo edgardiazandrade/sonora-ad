@@ -40,6 +40,54 @@ def _decode_audio_ffmpeg_16k(media_path: Path) -> np.ndarray:
     return np.frombuffer(proc.stdout, dtype=np.float32).copy()
 
 
+def _windowed_vad(stream, detect):
+    """Own 30 s per call with 2 s of context on either side, in samples."""
+    rate = 16000
+    step, pad = 30 * rate, 2 * rate
+    left = b""
+    block = stream.read((step + pad) * 4)
+    if not block:
+        raise RuntimeError("FFmpeg returned no audio")
+    pos = 0
+    result = []
+    while block:
+        if len(block) % 4:
+            raise RuntimeError("Incomplete float32 sample")
+        audio = np.frombuffer(left + block, dtype="<f4")
+        origin = pos - len(left) // 4
+        stop = pos + min(step, len(block) // 4)
+        for item in detect(audio):
+            start = max(pos, origin + item["start"])
+            end = min(stop, origin + item["end"])
+            if end <= start:
+                continue
+            if result and start <= result[-1]["end"]:
+                result[-1]["end"] = max(result[-1]["end"], end)
+            else:
+                result.append({"start": start, "end": end})
+        if len(block) <= step * 4:
+            break
+        left = block[(step - pad) * 4:step * 4]
+        block = block[step * 4:] + stream.read(step * 4)
+        pos = stop
+    return result
+
+
+def _stream_vad(media_path, detect):
+    cmd = [get_ffmpeg_exe(), "-nostdin", "-loglevel", "error", "-threads", "1",
+           "-i", str(media_path), "-map", "0:a:0", "-ac", "1", "-ar", "16000",
+           "-f", "f32le", "pipe:1"]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            chunks = _windowed_vad(proc.stdout, detect)
+            if proc.wait(timeout=10):
+                raise RuntimeError("FFmpeg failed during speech detection")
+            return chunks
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
 def detect_speech_intervals_vad(
     media_path: Path,
     threshold: float = 0.50,
@@ -51,14 +99,19 @@ def detect_speech_intervals_vad(
     from faster_whisper.vad import VadOptions, get_speech_timestamps
 
     t0 = time.time()
-    audio = _decode_audio_ffmpeg_16k(media_path)
     vad_opts = VadOptions(
         threshold=threshold,
         min_speech_duration_ms=min_speech_ms,
         min_silence_duration_ms=min_silence_ms,
         speech_pad_ms=speech_pad_ms,
     )
-    chunks = get_speech_timestamps(audio, vad_options=vad_opts, sampling_rate=16000)
+    def detect(audio):
+        return get_speech_timestamps(audio, vad_options=vad_opts, sampling_rate=16000)
+
+    if os.getenv("SONORA_LOW_MEMORY", "").lower() in {"1", "true", "yes", "on"}:
+        chunks = _stream_vad(media_path, detect)
+    else:
+        chunks = detect(_decode_audio_ffmpeg_16k(media_path))
     intervals = [
         (round(c["start"] / 16000.0, 2), round(c["end"] / 16000.0, 2))
         for c in chunks
