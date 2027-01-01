@@ -48,7 +48,7 @@ jobs:
               echo "Checking FFmpeg..."
               ffmpeg -version
               echo "Checking QuickJS..."
-              qjs -e "if (1 + 1 !== 2) throw new Error(\\"QuickJS failed\\")"
+              qjs -e "if (1 + 1 !== 2) throw 1"
               echo "Checking Node..."
               node --version
               echo "Checking PostgreSQL migrations..."
