@@ -1,0 +1,68 @@
+name: Backend Docker Linux Validation
+
+on:
+  push:
+    branches:
+      - validation/phase-3.5i-docker
+    paths:
+      - "backend/**"
+      - ".github/workflows/backend-docker-validation.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docker-linux-validation:
+    name: Build and test backend in Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout validation branch
+        uses: actions/checkout@v4
+
+      - name: Show runner environment
+        run: |
+          echo "Linux environment:"
+          uname -a
+          docker --version
+          docker info
+
+      - name: Build backend Docker image
+        run: |
+          docker build \
+            --pull \
+            --tag sonora-ad-backend:phase-3.5i \
+            ./backend
+
+      - name: Verify Docker image runtime
+        run: |
+          docker run --rm \
+            --entrypoint sh \
+            sonora-ad-backend:phase-3.5i \
+            -lc '
+              set -eu
+              echo "Checking non-root user..."
+              test "$(id -u)" = "1000"
+              echo "Checking FFmpeg..."
+              ffmpeg -version
+              echo "Checking QuickJS..."
+              qjs -e "if (1 + 1 !== 2) throw new Error(\"QuickJS failed\")"
+              echo "Checking Node..."
+              node --version
+              echo "Checking PostgreSQL migrations..."
+              test -f /app/migrations/postgres/001_initial_state_schema.sql
+              test -f /app/migrations/postgres/002_leases_and_fencing.sql
+              echo "Runtime checks passed."
+            '
+
+      - name: Run backend test suite inside Docker
+        run: |
+          docker run --rm \
+            --volume "${{ github.workspace }}/backend/tests:/tmp/sonora-tests:ro" \
+            sonora-ad-backend:phase-3.5i \
+            python -m unittest discover \
+              -s /tmp/sonora-tests \
+              -p "test_*.py" \
+              -v
