@@ -368,6 +368,92 @@ class OverlayRepository(private val context: Context) {
             .apply()
     }
 
+    data class PendingLocalJob(
+        val jobId: String,
+        val videoId: String,
+        val proxyFileName: String?,
+        val updatedAtMs: Long,
+    )
+
+    private fun pendingJobPrefKey(key: String): String =
+        "pending_local_job_" + key.hashCode().toUInt().toString(16) + "_" + key.length
+
+    fun savePendingLocalJob(
+        key: String,
+        jobId: String,
+        videoId: String,
+        proxyFileName: String?,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val cleanKey = key.trim()
+        if (cleanKey.isEmpty()) return
+        val encoded = listOf(
+            jobId.trim(),
+            videoId.trim(),
+            proxyFileName?.trim().orEmpty(),
+            nowMs.toString(),
+        ).joinToString("\n")
+        prefs.edit().putString(pendingJobPrefKey(cleanKey), encoded).apply()
+    }
+
+    fun getPendingLocalJob(key: String, nowMs: Long = System.currentTimeMillis()): PendingLocalJob? {
+        val prefKey = pendingJobPrefKey(key.trim())
+        val raw = prefs.getString(prefKey, null) ?: return null
+        val parts = raw.split("\n")
+        if (parts.size < 4) {
+            prefs.edit().remove(prefKey).apply()
+            return null
+        }
+        val updatedAt = parts[3].toLongOrNull() ?: 0L
+        if (!PendingLocalJobPolicy.isFresh(updatedAt, nowMs)) {
+            prefs.edit().remove(prefKey).apply()
+            return null
+        }
+        val jobId = parts[0].trim()
+        val videoId = parts[1].trim()
+        val proxyName = parts[2].trim().ifEmpty { null }
+        if (jobId.isEmpty() && proxyName == null) {
+            prefs.edit().remove(prefKey).apply()
+            return null
+        }
+        return PendingLocalJob(
+            jobId = jobId,
+            videoId = videoId,
+            proxyFileName = proxyName,
+            updatedAtMs = updatedAt,
+        )
+    }
+
+    fun clearPendingLocalJob(key: String) {
+        val cleanKey = key.trim()
+        if (cleanKey.isEmpty()) return
+        prefs.edit().remove(pendingJobPrefKey(cleanKey)).apply()
+    }
+
+    fun listActivePendingProxyFileNames(nowMs: Long = System.currentTimeMillis()): Set<String> {
+        val keep = mutableSetOf<String>()
+        val staleKeys = mutableListOf<String>()
+        prefs.all.forEach { (prefKey, value) ->
+            if (!prefKey.startsWith("pending_local_job_") || value !is String) return@forEach
+            val parts = value.split("\n")
+            val updatedAt = parts.getOrNull(3)?.toLongOrNull() ?: 0L
+            if (!PendingLocalJobPolicy.isFresh(updatedAt, nowMs)) {
+                staleKeys.add(prefKey)
+                return@forEach
+            }
+            val proxyName = parts.getOrNull(2)?.trim().orEmpty()
+            if (proxyName.isNotEmpty()) {
+                keep.add(proxyName)
+            }
+        }
+        if (staleKeys.isNotEmpty()) {
+            val ed = prefs.edit()
+            staleKeys.forEach { ed.remove(it) }
+            ed.apply()
+        }
+        return keep
+    }
+
     fun getFreeGeminiApiKey(): String {
         val enc = prefs.getString("gemini_api_key_enc", null).orEmpty()
         if (enc.isNotBlank()) {

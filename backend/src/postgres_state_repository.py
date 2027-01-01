@@ -1063,6 +1063,43 @@ class PostgresStateRepository(StateRepository):
 
         return self._run_tx(_op)
 
+    def verify_client_credentials_status(
+        self,
+        client_id: str,
+        client_secret: str,
+        *,
+        now_ts: float | None = None,
+    ) -> str:
+        """Verifica en modo lectura y distingue: 'ok', 'not_found', 'revoked', 'expired' o 'invalid_secret'."""
+        def _op(cur: Any) -> str:
+            cur.execute(
+                "SELECT secret_hash, hash_scheme, revoked, expires_at, (expires_at IS NOT NULL AND expires_at <= NOW()) AS is_expired "
+                "FROM client_credentials WHERE client_id = %s",
+                (client_id,),
+            )
+            r = cur.fetchone()
+            if r is None:
+                return "not_found"
+            stored_hash, scheme, revoked, exp_val, db_expired = str(r[0]), str(r[1]), bool(r[2]), r[3], bool(r[4])
+            if revoked:
+                return "revoked"
+            if now_ts is not None and exp_val is not None:
+                if float(now_ts) >= _ts_to_epoch(exp_val):
+                    return "expired"
+            elif db_expired:
+                return "expired"
+            if scheme not in ("hmac-sha256-v1", "sha256-legacy"):
+                return "invalid_secret"
+            ok = verify_client_secret_hash(
+                client_secret,
+                stored_hash,
+                scheme,
+                pepper=self.config.credential_pepper,
+            )
+            return "ok" if ok else "invalid_secret"
+
+        return str(self._run_tx(_op))
+
     def verify_client_credentials(
         self,
         client_id: str,

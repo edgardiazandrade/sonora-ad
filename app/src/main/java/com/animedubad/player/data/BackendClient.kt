@@ -89,6 +89,7 @@ data class JobStatusResponse(
     @SerialName("job_id") val jobId: String,
     @SerialName("video_id") val videoId: String,
     val status: String,
+    @SerialName("durable_state") val durableState: String? = null,
     val cached: Boolean = false,
     @SerialName("progress_percent") val progressPercent: Int = 0,
     @SerialName("progress_message") val progressMessage: String = "",
@@ -625,6 +626,7 @@ class BackendClient(private val repository: OverlayRepository) {
         optionalFreeApiKey: String? = null,
         proxyFileOverride: File? = null,
         mediaInspection: LocalMediaInspection? = null,
+        deleteProxyAfterUpload: Boolean = true,
         onJobCreated: (String) -> Unit = {},
         onProgress: (percent: Int, message: String, liveSummary: String) -> Unit,
     ): Result<InstalledOverlayPackage> = withContext(Dispatchers.IO) {
@@ -770,7 +772,10 @@ class BackendClient(private val repository: OverlayRepository) {
                 }
             } finally {
                 // Eliminar el proxy temporal SOLO después de que OkHttp haya terminado de leerlo
-                ProxyCacheManager.deleteQuietly(proxyFileOverride)
+                // (cuando deleteProxyAfterUpload=false, el llamador lo conserva para reintentos recuperables)
+                if (deleteProxyAfterUpload) {
+                    ProxyCacheManager.deleteQuietly(proxyFileOverride)
+                }
             }
 
             currentStage = ProcessingStage.ANALYZING_GEMINI
@@ -847,6 +852,97 @@ class BackendClient(private val repository: OverlayRepository) {
         }
     }
 
+    suspend fun lookupRemoteJobStatus(baseUrl: String, jobId: String): JobStatusResponse? =
+        withContext(Dispatchers.IO) {
+            val cleanJobId = jobId.trim()
+            if (cleanJobId.isEmpty()) return@withContext null
+            val base = normalizeAndValidateBaseUrl(baseUrl)
+            try {
+                val text = httpGetText("$base/jobs/$cleanJobId")
+                json.decodeFromString<JobStatusResponse>(text)
+            } catch (err: Exception) {
+                val msg = err.message.orEmpty()
+                if (msg.contains("HTTP 404") || msg.contains("HTTP 403")) null else throw err
+            }
+        }
+
+    suspend fun resumeOrDownloadExistingLocalJob(
+        baseUrl: String,
+        initialJob: JobStatusResponse,
+        onJobCreated: (String) -> Unit = {},
+        onProgress: (percent: Int, message: String, liveSummary: String) -> Unit,
+    ): Result<InstalledOverlayPackage> = withContext(Dispatchers.IO) {
+        val startedMs = System.currentTimeMillis()
+        var currentStage = ProcessingStage.ANALYZING_GEMINI
+        runCatching {
+            val base = normalizeAndValidateBaseUrl(baseUrl)
+            var job = initialJob
+            onJobCreated(job.jobId)
+            onProgress(
+                (55 + (job.progressPercent * 0.38f).toInt()).coerceIn(56, 93),
+                job.progressMessage.ifBlank { "Recuperando trabajo previo..." },
+                job.liveSummary,
+            )
+
+            var consecutivePollErrors = 0
+            while (job.status == "queued" || job.status == "processing") {
+                delay(2500L)
+                val pollResult = runCatching {
+                    val pollText = httpGetText("$base/jobs/${job.jobId}")
+                    json.decodeFromString<JobStatusResponse>(pollText)
+                }
+                if (pollResult.isSuccess) {
+                    consecutivePollErrors = 0
+                    job = pollResult.getOrThrow()
+                    val mappedPct = (55 + (job.progressPercent * 0.38f).toInt()).coerceIn(56, 93)
+                    onProgress(
+                        mappedPct,
+                        job.progressMessage.ifBlank { "Analizando con Gemini..." },
+                        job.liveSummary,
+                    )
+                } else {
+                    consecutivePollErrors++
+                    if (consecutivePollErrors >= 6) {
+                        throw pollResult.exceptionOrNull() ?: IllegalStateException("Se perdió conexión con el servidor.")
+                    }
+                    onProgress(
+                        (55 + (job.progressPercent * 0.38f).toInt()).coerceIn(56, 93),
+                        "Reconectando con el servidor ($consecutivePollErrors/6)...",
+                        job.liveSummary,
+                    )
+                }
+            }
+
+            if (job.status == "cancelled") {
+                error("Trabajo cancelado por el usuario.")
+            }
+            if (job.status != "completed") {
+                error(job.progressMessage.ifBlank { "No se pudo procesar el video local." })
+            }
+
+            currentStage = ProcessingStage.DOWNLOADING_MANIFEST
+            onProgress(95, "Descargando guion ligero manifest.json...", job.liveSummary)
+            val pkg = LocalTransferRetryPolicy.executeSingleAutoRetry(
+                isIdempotentTransfer = true,
+                onAutoRetry = {
+                    onProgress(95, "Error temporal al descargar resultado. Reintentando automáticamente (1/1)...", job.liveSummary)
+                },
+            ) {
+                downloadYouTubePackage(base, job.videoId).getOrThrow()
+            }
+            onProgress(98, "Guion recibido correctamente.", pkg.manifest.summary.ifBlank { job.liveSummary })
+            pkg
+        }.recoverCatching { err ->
+            val report = ProcessingErrorClassifier.classify(
+                error = err,
+                stage = currentStage,
+                jobId = initialJob.jobId,
+                elapsedMs = System.currentTimeMillis() - startedMs,
+            )
+            throw StructuredProcessingException(report, err)
+        }
+    }
+
     private fun httpGetText(urlStr: String, retryOn401: Boolean = true): String {
         val parsed = URL(urlStr)
         val base = "${parsed.protocol}://${parsed.authority}"
@@ -857,10 +953,10 @@ class BackendClient(private val repository: OverlayRepository) {
                 .get()
                 .build()
             httpClient.newCall(req).execute().use { resp ->
-                if (resp.code == 401 && retryOn401) {
+                val text = resp.body?.string().orEmpty()
+                if (UploadSessionPolicy.canRenew(resp.code, text, renewed = !retryOn401)) {
                     return@execute httpGetText(urlStr, retryOn401 = false)
                 }
-                val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     error("Error del servidor (HTTP ${resp.code}): ${text.take(220)}")
                 }
@@ -889,7 +985,8 @@ class BackendClient(private val repository: OverlayRepository) {
                 .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
             httpClient.newCall(req).execute().use { resp ->
-                if (resp.code == 401 && retryOn401) {
+                val text = resp.body?.string().orEmpty()
+                if (UploadSessionPolicy.canRenew(resp.code, text, renewed = !retryOn401)) {
                     return@execute httpPostJson(
                         urlStr = urlStr,
                         jsonBody = jsonBody,
@@ -898,7 +995,6 @@ class BackendClient(private val repository: OverlayRepository) {
                         retryOn401 = false,
                     )
                 }
-                val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     error("Error del servidor (HTTP ${resp.code}): ${text.take(220)}")
                 }
@@ -924,8 +1020,12 @@ class BackendClient(private val repository: OverlayRepository) {
                 .build()
             httpClient.newCall(req).execute().use { resp ->
                 if (resp.code == 401 && retryOn401) {
-                    httpDownloadToFile(urlStr, outFile, expectedSizeBytes, retryOn401 = false)
-                    return@execute
+                    val errBody = resp.body?.string().orEmpty()
+                    if (UploadSessionPolicy.canRenew(resp.code, errBody, renewed = false)) {
+                        httpDownloadToFile(urlStr, outFile, expectedSizeBytes, retryOn401 = false)
+                        return@execute
+                    }
+                    error("No se pudo descargar archivo (HTTP 401): ${errBody.take(220)}")
                 }
                 if (!resp.isSuccessful) {
                     error("No se pudo descargar archivo (HTTP ${resp.code}).")

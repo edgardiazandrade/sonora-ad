@@ -165,6 +165,15 @@ object ProxyCacheManager {
         return runCatching { proxyFile.exists() && proxyFile.delete() }.getOrDefault(false)
     }
 
+    fun findReusableProxy(cacheRoot: File, fileName: String?): File? {
+        val clean = fileName?.trim().orEmpty()
+        if (clean.isEmpty() || clean.contains('/') || clean.contains('\\') || clean.contains("..")) {
+            return null
+        }
+        val candidate = File(proxyDirectory(cacheRoot), clean)
+        return if (candidate.isFile && validateProxyReadyForUpload(candidate) == null) candidate else null
+    }
+
     fun cleanupStaleProxies(cacheRoot: File, keepFileNames: Set<String> = emptySet()): Int {
         val dir = File(cacheRoot, PROXY_DIR_NAME)
         if (!dir.isDirectory) return 0

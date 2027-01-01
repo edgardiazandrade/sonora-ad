@@ -1074,14 +1074,22 @@ def _authenticate_verified_client(
     if _STATE_BACKEND == "postgres":
         try:
             verified = _STATE_REPOSITORY.verify_client_credentials(client_id, secret)
+            if verified:
+                return client_id
+            status_fn = getattr(_STATE_REPOSITORY, "verify_client_credentials_status", None)
+            auth_status = status_fn(client_id, secret) if callable(status_fn) else "invalid_secret"
         except StateRepositoryUnavailableError as exc:
             raise HTTPException(
                 status_code=503,
                 detail="Servicio de autenticación temporalmente indisponible. Intenta nuevamente más tarde.",
             ) from exc
-        if not verified:
-            raise HTTPException(status_code=401, detail="Credencial de cliente inválida o revocada.")
-        return client_id
+        if auth_status == "not_found":
+            raise HTTPException(status_code=401, detail="Credencial de cliente no reconocida.")
+        if auth_status == "revoked":
+            raise HTTPException(status_code=401, detail="Credencial de cliente revocada.")
+        if auth_status == "expired":
+            raise HTTPException(status_code=401, detail="Credencial de cliente expirada.")
+        raise HTTPException(status_code=401, detail="Credencial de cliente inválida.")
 
     cred = get_client_credential(client_id)
     if cred is None:

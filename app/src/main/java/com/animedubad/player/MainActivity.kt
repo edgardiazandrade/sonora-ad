@@ -59,6 +59,7 @@ import com.animedubad.player.data.LocalVideoAccessStatus
 import com.animedubad.player.data.LocalVideoCheckResult
 import com.animedubad.player.data.LocalVideoIdentityValidator
 import com.animedubad.player.data.OverlayRepository
+import com.animedubad.player.data.PendingLocalJobPolicy
 import com.animedubad.player.data.ProcessingErrorClassifier
 import com.animedubad.player.data.ProcessingStage
 import com.animedubad.player.data.ProxyCacheManager
@@ -139,8 +140,11 @@ class MainActivity : ComponentActivity() {
 
         val repository = OverlayRepository(applicationContext)
         val acousticIndexRepository = AcousticIndexRepository(applicationContext)
-        // Limpiar proxies temporales huérfanos de cierres inesperados previos sin tocar videos originales
-        ProxyCacheManager.cleanupStaleProxies(applicationContext.cacheDir)
+        // Limpiar proxies temporales huérfanos de cierres inesperados previos sin tocar videos originales ni pendientes activos
+        ProxyCacheManager.cleanupStaleProxies(
+            applicationContext.cacheDir,
+            keepFileNames = repository.listActivePendingProxyFileNames(),
+        )
         val backendClient = BackendClient(repository)
         val sharedYouTubeId = extractSharedYouTubeId(intent)
 
@@ -701,6 +705,7 @@ class MainActivity : ComponentActivity() {
                     }
 
                     is ScreenState.LoadingLocal -> {
+                        var activePendingKey by remember(s.localVideoUri, s.mode) { mutableStateOf<String?>(null) }
                         LaunchedEffect(s.localVideoUri, s.mode, s.attempt) {
                             loadingError = null
                             readyPackageForPlayer = null
@@ -722,6 +727,13 @@ class MainActivity : ComponentActivity() {
                                     fallbackSizeBytes = linkMeta.sizeBytes,
                                 )
                             }
+                            val pendingKey = PendingLocalJobPolicy.buildKey(
+                                serverUrl = serverUrl,
+                                partialSha256 = linkMeta.partialSha256,
+                                sizeBytes = linkMeta.sizeBytes,
+                                mode = s.mode,
+                            )
+                            activePendingKey = pendingKey
 
                             // 1) Huella acústica (.sraf) DESACOPLADA: se genera primero desde el audio ORIGINAL
                             //    y se guarda provisionalmente para sobrevivir aunque falle la red, el proxy o Gemini.
@@ -804,64 +816,132 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
 
-                            // 2) Preparar proxy ligero 480p / 1 fps en Android ANTES de subir a Render
-                            loadingPercent = 21
-                            loadingMessage = "Preparando proxy de análisis (480p)..."
-                            val proxyResult = runCatching {
-                                LocalProxyTranscoder.transcodeToProxy(
+                            // 2) Reutilizar trabajo remoto pendiente (evita retranscodificar, resubir y repetir Gemini)
+                            val existingPending = repository.getPendingLocalJob(pendingKey)
+                            var reusableProxyFile = ProxyCacheManager.findReusableProxy(
+                                applicationContext.cacheDir,
+                                existingPending?.proxyFileName,
+                            )
+                            var res: Result<InstalledOverlayPackage>? = null
+                            var proxySizeForReport: Long? = reusableProxyFile?.length()
+
+                            if (existingPending != null && existingPending.jobId.isNotBlank()) {
+                                loadingPercent = 21
+                                loadingMessage = "Verificando progreso guardado en el servidor..."
+                                val remoteLookup = runCatching {
+                                    backendClient.lookupRemoteJobStatus(serverUrl, existingPending.jobId)
+                                }
+                                if (remoteLookup.isSuccess) {
+                                    val remoteJob = remoteLookup.getOrNull()
+                                    when (PendingLocalJobPolicy.decideResumeAction(remoteJob?.status, remoteJob?.durableState)) {
+                                        PendingLocalJobPolicy.ResumeAction.DOWNLOAD_READY,
+                                        PendingLocalJobPolicy.ResumeAction.POLL_EXISTING -> {
+                                            val jobToResume = checkNotNull(remoteJob)
+                                            activeRemoteJobId = jobToResume.jobId
+                                            res = backendClient.resumeOrDownloadExistingLocalJob(
+                                                baseUrl = serverUrl,
+                                                initialJob = jobToResume,
+                                                onJobCreated = { jobId -> activeRemoteJobId = jobId },
+                                                onProgress = { pct, msg, liveSum ->
+                                                    loadingPercent = pct
+                                                    loadingMessage = msg
+                                                    if (liveSum.isNotBlank()) loadingLiveSummary = liveSum
+                                                },
+                                            )
+                                        }
+                                        PendingLocalJobPolicy.ResumeAction.REUPLOAD_REUSING_PROXY -> {
+                                            // Conservar el proxy local idéntico para que el servidor deduplice al mismo job_id
+                                        }
+                                        PendingLocalJobPolicy.ResumeAction.CLEAR_AND_START_FRESH -> {
+                                            ProxyCacheManager.deleteQuietly(reusableProxyFile)
+                                            reusableProxyFile = null
+                                            repository.clearPendingLocalJob(pendingKey)
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 3) Preparar proxy ligero 480p / 1 fps SOLO si no se reanudó el trabajo remoto ni existe proxy válido
+                            if (res == null) {
+                                val proxyFileToUpload = reusableProxyFile ?: run {
+                                    loadingPercent = 21
+                                    loadingMessage = "Preparando proxy de análisis (480p)..."
+                                    val proxyResult = runCatching {
+                                        LocalProxyTranscoder.transcodeToProxy(
+                                            context = applicationContext,
+                                            videoUri = s.localVideoUri,
+                                            inspection = mediaInspection,
+                                            jobToken = "local_${linkMeta.partialSha256.take(16)}_${linkMeta.sizeBytes}",
+                                            onProgress = { pct ->
+                                                loadingPercent = (21 + (pct * 0.14f).toInt()).coerceIn(21, 35)
+                                            },
+                                        )
+                                    }
+                                    val proxyOutcome = proxyResult.getOrElse { err ->
+                                        val report = ProcessingErrorClassifier.classify(
+                                            error = err,
+                                            stage = ProcessingStage.PREPARING_PROXY,
+                                            originalSizeBytes = mediaInspection.sizeBytes,
+                                            containerMime = mediaInspection.containerMime,
+                                            videoCodec = mediaInspection.videoMime,
+                                            audioCodec = mediaInspection.audioMime,
+                                        )
+                                        val srafNote = if (provisionalFingerprintReady) {
+                                            "\n\nTu huella acústica (.sraf) local ya quedó guardada en el dispositivo ($srafCoverageNote)."
+                                        } else {
+                                            ""
+                                        }
+                                        loadingError = report.userMessageEs + srafNote
+                                        val techLog = report.toTechnicalLogString()
+                                        lastErrorLog = techLog
+                                        repository.saveLastErrorLog(techLog)
+                                        return@LaunchedEffect
+                                    }
+                                    repository.savePendingLocalJob(
+                                        key = pendingKey,
+                                        jobId = existingPending?.jobId.orEmpty(),
+                                        videoId = existingPending?.videoId.orEmpty(),
+                                        proxyFileName = proxyOutcome.proxyFile.name,
+                                    )
+                                    proxyOutcome.proxyFile
+                                }
+                                reusableProxyFile = proxyFileToUpload
+                                proxySizeForReport = proxyFileToUpload.length()
+
+                                // 4) Subir el proxy ligero (<= 80 MB) y generar/reanudar guion con Gemini
+                                res = backendClient.uploadLocalVideoAndGenerate(
                                     context = applicationContext,
+                                    baseUrl = serverUrl,
                                     videoUri = s.localVideoUri,
-                                    inspection = mediaInspection,
-                                    jobToken = "local_${s.attempt}_${linkMeta.partialSha256.take(8)}",
-                                    onProgress = { pct ->
-                                        loadingPercent = (21 + (pct * 0.14f).toInt()).coerceIn(21, 35)
+                                    displayName = s.displayName,
+                                    mode = s.mode,
+                                    optionalFreeApiKey = apiKey,
+                                    proxyFileOverride = proxyFileToUpload,
+                                    mediaInspection = mediaInspection,
+                                    deleteProxyAfterUpload = false,
+                                    onJobCreated = { jobId ->
+                                        activeRemoteJobId = jobId
+                                        repository.savePendingLocalJob(
+                                            key = pendingKey,
+                                            jobId = jobId,
+                                            videoId = "",
+                                            proxyFileName = proxyFileToUpload.name,
+                                        )
+                                    },
+                                    onProgress = { pct, msg, liveSum ->
+                                        loadingPercent = pct
+                                        loadingMessage = msg
+                                        if (liveSum.isNotBlank()) loadingLiveSummary = liveSum
                                     },
                                 )
                             }
-
-                            val proxyOutcome = proxyResult.getOrElse { err ->
-                                val report = ProcessingErrorClassifier.classify(
-                                    error = err,
-                                    stage = ProcessingStage.PREPARING_PROXY,
-                                    originalSizeBytes = mediaInspection.sizeBytes,
-                                    containerMime = mediaInspection.containerMime,
-                                    videoCodec = mediaInspection.videoMime,
-                                    audioCodec = mediaInspection.audioMime,
-                                )
-                                val srafNote = if (provisionalFingerprintReady) {
-                                    "\n\nTu huella acústica (.sraf) local ya quedó guardada en el dispositivo ($srafCoverageNote)."
-                                } else {
-                                    ""
-                                }
-                                loadingError = report.userMessageEs + srafNote
-                                val techLog = report.toTechnicalLogString()
-                                lastErrorLog = techLog
-                                repository.saveLastErrorLog(techLog)
-                                return@LaunchedEffect
-                            }
-
-                            // 3) Subir el proxy ligero (<= 80 MB) y generar guion con Gemini
-                            val res = backendClient.uploadLocalVideoAndGenerate(
-                                context = applicationContext,
-                                baseUrl = serverUrl,
-                                videoUri = s.localVideoUri,
-                                displayName = s.displayName,
-                                mode = s.mode,
-                                optionalFreeApiKey = apiKey,
-                                proxyFileOverride = proxyOutcome.proxyFile,
-                                mediaInspection = mediaInspection,
-                                onJobCreated = { jobId -> activeRemoteJobId = jobId },
-                                onProgress = { pct, msg, liveSum ->
-                                    loadingPercent = pct
-                                    loadingMessage = msg
-                                    if (liveSum.isNotBlank()) loadingLiveSummary = liveSum
-                                },
-                            )
                             activeRemoteJobId = null
-                            res.onSuccess { downloaded ->
+                            checkNotNull(res).onSuccess { downloaded ->
+                                ProxyCacheManager.deleteQuietly(reusableProxyFile)
+                                repository.clearPendingLocalJob(pendingKey)
                                 repository.saveLocalVideoLink(downloaded.directory, linkMeta)
 
-                                // 4) Vincular la huella provisional ya generada con el manifest definitivo (sin duplicar)
+                                // 5) Vincular la huella provisional ya generada con el manifest definitivo (sin duplicar)
                                 if (provisionalFingerprintReady) {
                                     loadingPercent = 99
                                     loadingMessage = "Vinculando huella acústica y guion..."
@@ -898,7 +978,7 @@ class MainActivity : ComponentActivity() {
                                         error = err,
                                         stage = ProcessingStage.ANALYZING_GEMINI,
                                         originalSizeBytes = mediaInspection.sizeBytes,
-                                        proxySizeBytes = proxyOutcome.proxySizeBytes,
+                                        proxySizeBytes = proxySizeForReport,
                                         containerMime = mediaInspection.containerMime,
                                         videoCodec = mediaInspection.videoMime,
                                         audioCodec = mediaInspection.audioMime,
@@ -937,6 +1017,13 @@ class MainActivity : ComponentActivity() {
                             onCancel = {
                                 val jobToCancel = activeRemoteJobId
                                 activeRemoteJobId = null
+                                activePendingKey?.let { key ->
+                                    val cachedName = repository.getPendingLocalJob(key)?.proxyFileName
+                                    ProxyCacheManager.deleteQuietly(
+                                        ProxyCacheManager.findReusableProxy(applicationContext.cacheDir, cachedName)
+                                    )
+                                    repository.clearPendingLocalJob(key)
+                                }
                                 if (!jobToCancel.isNullOrBlank()) {
                                     scope.launch { backendClient.cancelRemoteJob(serverUrl, jobToCancel) }
                                 }

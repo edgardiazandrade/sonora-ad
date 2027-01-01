@@ -361,6 +361,16 @@ class StateRepository(ABC):
     def verify_client_credentials(self, client_id: str, client_secret: str, *, now_ts: float | None = None) -> bool:
         ...
 
+    def verify_client_credentials_status(
+        self,
+        client_id: str,
+        client_secret: str,
+        *,
+        now_ts: float | None = None,
+    ) -> str:
+        """Devuelve estado exacto ('ok', 'not_found', 'revoked', 'expired', 'invalid_secret')."""
+        return "ok" if self.verify_client_credentials(client_id, client_secret, now_ts=now_ts) else "invalid_secret"
+
     @abstractmethod
     def revoke_client(self, client_id: str) -> bool:
         ...
@@ -885,19 +895,34 @@ class LocalStateRepository(StateRepository):
         with self._lock:
             return self._credentials.get(client_id)
 
-    def verify_client_credentials(self, client_id: str, client_secret: str, *, now_ts: float | None = None) -> bool:
+    def verify_client_credentials_status(
+        self,
+        client_id: str,
+        client_secret: str,
+        *,
+        now_ts: float | None = None,
+    ) -> str:
         now = float(now_ts) if now_ts is not None else time.time()
         rec = self._get_client_record(client_id)
-        if rec is None or rec.revoked:
-            return False
+        if rec is None:
+            return "not_found"
+        if rec.revoked:
+            return "revoked"
         if rec.expires_at is not None and now >= rec.expires_at:
-            return False
-        return verify_client_secret_hash(
+            return "expired"
+        ok = verify_client_secret_hash(
             client_secret,
             rec.secret_hash,
             rec.hash_scheme,
             pepper=self._auth_pepper,
         )
+        if not ok:
+            return "invalid_secret"
+        self.update_client_last_seen(client_id, now_ts=now)
+        return "ok"
+
+    def verify_client_credentials(self, client_id: str, client_secret: str, *, now_ts: float | None = None) -> bool:
+        return self.verify_client_credentials_status(client_id, client_secret, now_ts=now_ts) == "ok"
 
     def revoke_client(self, client_id: str) -> bool:
         if self._db_path_provider is not None:
