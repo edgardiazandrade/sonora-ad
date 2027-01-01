@@ -16,6 +16,7 @@ from typing import Any
 
 import imageio_ffmpeg
 
+from src.mem_diag import log_memory_snapshot
 from src.pot_provider import (
     classify_ytdlp_error,
     get_ytdlp_pot_args,
@@ -635,12 +636,22 @@ def cut_clip(
         ]
     )
 
+    t_cut = time.monotonic()
     proc = subprocess.run(
         cmd,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
+    )
+    cut_ms = round((time.monotonic() - t_cut) * 1000.0, 2)
+    log_memory_snapshot(
+        "cut_clip_done",
+        extra={
+            "exit_code": proc.returncode,
+            "elapsed_ms": cut_ms,
+            "threads": "1" if is_low_memory_mode() else "auto",
+        },
     )
     if proc.returncode != 0:
         raise RuntimeError(
@@ -729,6 +740,10 @@ def make_analysis_clip(
             f"[MEDIA:direct_reuse] file={input_path.name} dur={total_dur:.1f}s "
             f"size_mb={inspection.size_bytes / (1024 * 1024):.1f} probe_ms={inspection.probe_ms:.0f}"
         )
+        log_memory_snapshot(
+            "make_analysis_clip_done",
+            extra={"route": "reused_proxy", "probe_ms": round(inspection.probe_ms, 1), "threads": "0"},
+        )
         return input_path
 
     # Ruta rápida 2 (conservadora): stream copy SOLO si inicia en t=0 (keyframe garantizado) y proxy es compatible
@@ -793,6 +808,10 @@ def make_analysis_clip(
                     print(
                         f"[MEDIA:stream_copy_validated] file={input_path.name} dur={out_dur:.1f}s "
                         f"ffmpeg_ms={copy_ms:.0f}"
+                    )
+                    log_memory_snapshot(
+                        "make_analysis_clip_done",
+                        extra={"route": "stream_copy_validated", "elapsed_ms": copy_ms, "threads": "1" if is_low_memory_mode() else "auto"},
                     )
                     return output_path
             output_path.unlink(missing_ok=True)
@@ -887,6 +906,14 @@ def make_analysis_clip(
             )
             if diagnostics_out is not None:
                 diagnostics_out.append(diag)
+            log_memory_snapshot(
+                "make_analysis_clip_done",
+                extra={
+                    "route": diag.route_chosen,
+                    "elapsed_ms": ff_ms,
+                    "threads": "1" if is_low_memory_mode() else "auto",
+                },
+            )
             return output_path
 
         output_path.unlink(missing_ok=True)

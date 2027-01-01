@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - validation/phase-3.5i-docker
+      - staging/phase-3.5m-render
     paths:
       - "backend/**"
       - ".github/workflows/backend-docker-validation.yml"

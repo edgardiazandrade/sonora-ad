@@ -1,0 +1,40 @@
+# Secrets & local environment
+.env
+.env.*
+*.pem
+*.key
+
+# Virtualenvs & Python caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+
+# Local runtime state, caches & databases
+durable_store_sim/
+cache_overlays/
+work/
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.log
+
+# Local media & temp artifacts
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.part
+
+# VCS / OS metadata
+.git/
+.gitignore
+.DS_Store
+Thumbs.db

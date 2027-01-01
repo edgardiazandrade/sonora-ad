@@ -68,6 +68,7 @@ from src.gemini_quota import (
 )
 from src.google_tts_engine import get_monthly_google_usage
 from src.media_validator import validate_upload_metadata, validate_uploaded_file_signature
+from src.mem_diag import log_memory_snapshot
 from src.overlay_exporter import extract_youtube_video_id
 from src.pot_provider import check_pot_provider_health
 from src.state_store import (
@@ -370,6 +371,7 @@ def execute_durable_local_pipeline(
     eff_byok_key = (byok_key or "").strip() or None
     eff_quota_scope = _quota_scope_for_key(eff_byok_key)
     try:
+        log_memory_snapshot("durable_job_start", job_id=job_id, extra={"recovery": is_recovery, "mode": rec.mode})
         heartbeat.ensure_valid(now_ts=_cur_now())
         if cancel_check is not None and cancel_check():
             raise JobCancelledError("Trabajo cancelado por el usuario antes de iniciar.")
@@ -589,6 +591,7 @@ def execute_durable_local_pipeline(
         # Libera el lease ÚNICAMENTE si seguimos siendo el propietario exacto (worker_id + lease_id + fencing_token)
         heartbeat.stop(release=True)
         shutil.rmtree(temp_work_dir, ignore_errors=True)
+        log_memory_snapshot("durable_job_end", job_id=job_id)
 
 _STARTUP_LOCK = threading.RLock()
 _STARTUP_COMPLETED = False
@@ -615,6 +618,7 @@ def _run_startup_sequence() -> dict[str, Any]:
         interrupted = mark_interrupted_jobs_on_startup()
         recovery = recover_and_enqueue_durable_jobs(enqueue=True)
         _STARTUP_COMPLETED = True
+        log_memory_snapshot("startup_ready", extra={"state_backend": _STATE_BACKEND})
         if interrupted or recovery["enqueued"] or recovery["marked_failed"] or recovery["corrupt"] or recovery["inconsistent"]:
             print(
                 f"[STARTUP] {interrupted} trabajos SQLite marcados como interrumpidos; "
@@ -2200,6 +2204,7 @@ async def create_local_upload_job(
         f"received={written} recv_ms={recv_ms} val_ms={val_ms} sig={sig_info} "
         f"queue_active={active_queue} total_ms={total_ms}"
     )
+    log_memory_snapshot("upload_persisted", job_id=job_id, extra={"bytes": written, "total_ms": total_ms})
     return _public_job_view(job_record)
 
 
