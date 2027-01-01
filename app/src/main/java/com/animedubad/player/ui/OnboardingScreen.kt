@@ -727,7 +727,7 @@ fun OnboardingScreen(
                                 color = TextPrimary,
                             )
                             Text(
-                                text = "Sonora AD funciona sin introducir ninguna clave API. Si deseas usar tu propia clave de Gemini o ajustar el tope diario, puedes abrir Configuración avanzada.",
+                                text = "SonorAD Pruebas usa un servidor independiente. Para generar contenido nuevo, añade una clave de Gemini de pruebas en Configuración avanzada.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary,
                             )
@@ -869,14 +869,14 @@ fun OnboardingScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
-                        text = "Opcional: puedes dejar la clave vacía para usar el servidor. Si introduces una clave propia de Gemini, se guardará cifrada en Android Keystore.",
+                        text = "La clave se guarda cifrada en este dispositivo y se envía al servidor de pruebas al solicitar un análisis.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary,
                     )
                     OutlinedTextField(
                         value = apiKeyInput,
                         onValueChange = { apiKeyInput = it },
-                        label = { Text("API de Gemini (opcional)") },
+                        label = { Text("Clave de Gemini para análisis nuevos") },
                         placeholder = { Text("Dejar vacío para usar la del servidor") },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
