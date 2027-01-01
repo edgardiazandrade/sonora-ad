@@ -8,7 +8,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from src.durable_storage import (
     CorruptStoredObjectError,
@@ -455,11 +455,12 @@ class GeminiCheckpointManager:
         if safe_stage not in ("consolidated", "polished"):
             return None
         key = self.script_artifact_object_key(job_id, safe_stage, expected_params_fingerprint)
-        if not self.storage.exists(key):
-            return None
+        # A failed read must stop recovery before Gemini can be billed again.
         try:
             raw = self.storage.get_json(key)
-        except (CorruptStoredObjectError, Exception) as exc:
+            if raw is None:
+                return None
+        except CorruptStoredObjectError as exc:
             emit_pipeline_event(
                 "SCRIPT_ARTIFACT_REJECTED",
                 job_id=job_id,
@@ -661,7 +662,7 @@ class GeminiCheckpointManager:
                         )
                         continue
                     cp = BlockCheckpoint.model_validate(raw)
-                except (CorruptStoredObjectError, Exception) as exc:
+                except (CorruptStoredObjectError, ValidationError) as exc:
                     rejected_authoritative_keys.add(ref.object_key)
                     emit_pipeline_event(
                         "CHECKPOINT_REJECTED",
@@ -696,7 +697,7 @@ class GeminiCheckpointManager:
                 if raw is None:
                     continue
                 cp = BlockCheckpoint.model_validate(raw)
-            except (CorruptStoredObjectError, Exception) as exc:
+            except (CorruptStoredObjectError, ValidationError) as exc:
                 emit_pipeline_event(
                     "CHECKPOINT_REJECTED",
                     job_id=job_id,
