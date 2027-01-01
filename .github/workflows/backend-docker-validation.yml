@@ -3,6 +3,7 @@ name: Backend Docker Linux Validation
 on:
   push:
     branches:
+      - validation/v0.2.8-r2-readiness
       - validation/phase-3.6c3-persistence
       - fix/phase-3.6c2-memory
       - validation/phase-3.5i-docker

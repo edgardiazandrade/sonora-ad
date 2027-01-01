@@ -671,6 +671,30 @@ _STARTUP_LOCK = threading.RLock()
 _STARTUP_COMPLETED = False
 
 
+def _verify_private_storage(storage, expected_bucket: str) -> None:
+    """Fail startup on an unusable private bucket, without logging credentials."""
+    from src.r2_storage_adapter import R2ObjectStorageAdapter
+    if not isinstance(storage, R2ObjectStorageAdapter) or storage.config.bucket != expected_bucket:
+        raise RuntimeError("Private storage backend or bucket mismatch")
+    nonce = uuid.uuid4().hex
+    key = f"healthchecks/{nonce}.json"
+    payload = {"probe": nonce}
+    try:
+        storage.put_json(key, payload)
+        try:
+            if storage.get_json(key) != payload:
+                raise RuntimeError("readback mismatch")
+            if key not in storage.list_keys(f"healthchecks/{nonce}"):
+                raise RuntimeError("list mismatch")
+        finally:
+            storage.delete(key)
+        if storage.exists(key):
+            raise RuntimeError("probe cleanup failed")
+    except Exception as exc:
+        raise RuntimeError(f"Private storage check failed ({type(exc).__name__})") from None
+    print("[storage] R2 write/read/list/delete verified", flush=True)
+
+
 def _run_startup_sequence() -> dict[str, Any]:
     """Ejecuta la secuencia ordenada de inicialización del servidor (protegida contra doble ejecución)."""
     global _STARTUP_COMPLETED
@@ -691,6 +715,9 @@ def _run_startup_sequence() -> dict[str, Any]:
                 expire_stale_gemini_reservations(state_repository=_STATE_REPOSITORY)
             except Exception:
                 pass
+        expected_bucket = os.getenv("SONORA_VERIFY_PRIVATE_BUCKET", "").strip()
+        if expected_bucket:
+            _verify_private_storage(_DURABLE_STORAGE, expected_bucket)
         _cleanup_abandoned_uploads()
         interrupted = mark_interrupted_jobs_on_startup()
         recovery = recover_and_enqueue_durable_jobs(enqueue=True)
