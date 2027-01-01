@@ -289,13 +289,13 @@ object LocalTransferRetryPolicy {
 
 class BackendClient(private val repository: OverlayRepository) {
     companion object {
-        const val DEFAULT_BACKEND_URL = "https://sonora-ad.onrender.com"
+        const val DEFAULT_BACKEND_URL = "https://sonora-ad-staging.onrender.com"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val OCTET_MEDIA_TYPE = "application/octet-stream".toMediaType()
 
         fun normalizeAndValidateBaseUrl(baseUrl: String): String {
             val clean = baseUrl.trim().trimEnd('/')
-            require(clean.isNotBlank()) { "La URL del servidor está vacía." }
+            require(clean == DEFAULT_BACKEND_URL) { "Esta versión solo admite el servidor de pruebas." }
             val parsed = URL(clean)
             val protocol = parsed.protocol.lowercase()
             val host = parsed.host.lowercase()
