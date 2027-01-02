@@ -10,7 +10,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.animedubad.player"
+        applicationId = "com.animedubad.player.pro"
         minSdk = 26
         targetSdk = 35
         versionCode = 12
