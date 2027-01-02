@@ -24,14 +24,12 @@ enum class ContentMediaCategory {
 /**
  * Estado inmutable de derechos (entitlements) del usuario actual.
  * - En la versión estándar actual, [isProVerifiedByLicense] es siempre false.
- * - [temporaryStandardLocalFingerprintException] habilita únicamente la excepción temporal
- *   autorizada para generar huellas .sraf locales en pruebas, sin otorgar permisos Pro ni
- *   publicación en la biblioteca comunitaria.
+ * - La generación de huellas está reservada a Pro; la excepción temporal queda desactivada.
  */
 data class SonoradEntitlementSnapshot(
     val planTier: SonoradPlanTier = SonoradPlanTier.STANDARD,
     val isProVerifiedByLicense: Boolean = false,
-    val temporaryStandardLocalFingerprintException: Boolean = true,
+    val temporaryStandardLocalFingerprintException: Boolean = false,
 ) {
     val isEffectivePro: Boolean
         get() = planTier == SonoradPlanTier.PRO && isProVerifiedByLicense
@@ -51,13 +49,13 @@ data class FeatureGateDecision(
 object SonoradEntitlementPolicy {
 
     /**
-     * Configuración vigente para la etapa actual (Estándar con excepción temporal solo para video local).
+     * Configuración vigente de Estándar: únicamente guion; sin generación de huellas.
      * Nunca simula una suscripción Pro.
      */
     fun currentBuildEntitlement(): SonoradEntitlementSnapshot = SonoradEntitlementSnapshot(
         planTier = SonoradPlanTier.STANDARD,
         isProVerifiedByLicense = false,
-        temporaryStandardLocalFingerprintException = true,
+        temporaryStandardLocalFingerprintException = false,
     )
 
     fun canGenerateAcousticFingerprint(
@@ -97,22 +95,11 @@ object SonoradEntitlementPolicy {
 
         // Versión Estándar (sin licencia Pro verificada)
         return when (source) {
-            ContentSourceKind.LOCAL_VIDEO -> {
-                if (entitlement.temporaryStandardLocalFingerprintException) {
-                    FeatureGateDecision(
-                        allowed = true,
-                        code = "temporary_standard_local_exception",
-                        reasonEs = "Excepción temporal de pruebas: generación local de guion y huella acústica .sraf.",
-                        isTemporaryStandardException = true,
-                    )
-                } else {
-                    FeatureGateDecision(
-                        allowed = false,
-                        code = "requires_pro_entitlement",
-                        reasonEs = "La generación de huellas acústicas requiere SonorAD Pro.",
-                    )
-                }
-            }
+            ContentSourceKind.LOCAL_VIDEO -> FeatureGateDecision(
+                allowed = false,
+                code = "requires_pro_entitlement",
+                reasonEs = "La generación de huellas acústicas requiere SonorAD Pro.",
+            )
             ContentSourceKind.NUVIO_MEDIA -> FeatureGateDecision(
                 allowed = false,
                 code = "requires_pro_entitlement",
